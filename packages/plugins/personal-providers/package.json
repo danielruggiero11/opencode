@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json.schemastore.org/package.json",
+  "name": "@opencode/plugin-personal-providers",
+  "version": "0.0.0",
+  "private": true,
+  "description": "ServiceNow, Power Automate, CDP and CDP-Web (M365/Word Copilot) providers loaded as an external OpenCode plugin",
+  "type": "module",
+  "exports": {
+    ".": "./src/plugin.ts",
+    "./server": "./src/plugin.ts",
+    "./*": null
+  },
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "bun check --no-script",
+    "typecheck:tsc": "tsc --noEmit",
+    "sidecar": "bun run src/cdp-web/sidecar.ts"
+  },
+  "dependencies": {
+    "@ai-sdk/provider": "3.0.19",
+    "@opencode/util": "workspace:*",
+    "js-tiktoken": "1.0.21",
+    "ws": "8.21.0"
+  },
+  "peerDependencies": {
+    "@opencode/plugin": "^2.0.27 || ^0.0.0-dev"
+  },
+  "devDependencies": {
+    "@opencode/plugin": "workspace:*",
+    "@tsconfig/bun": "1.0.9",
+    "@types/bun": "1.4.3",
+    "@types/ws": "8.18.1",
+    "@typescript/native": "npm:typescript@7.1.0-beta"
+  }
+}

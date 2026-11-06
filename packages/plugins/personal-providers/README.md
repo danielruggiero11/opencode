@@ -1,0 +1,59 @@
+# Personal providers
+
+ServiceNow, Power Automate, CDP and CDP-Web (M365 / Word Copilot) providers, loaded into
+the `upgrade-v2` build as an external plugin. **There are no edits to core.** Upstream
+upgrades only need this package to keep compiling against `@opencode/plugin`.
+
+## Run
+
+```powershell
+.\packages\plugins\personal-providers\script\opencode-upgrade.ps1 --standalone
+```
+
+The launcher sets `OPENCODE_CONFIG` to [`opencode.jsonc`](opencode.jsonc). That overlay only
+registers this package as a plugin. The provider entries stay in the shared
+`~/.config/opencode/opencode.jsonc` in the legacy `provider`/`npm`/`options` shape, which
+upstream migrates automatically, so the `personal-edits` binary keeps working against the
+same file. Use `--standalone` so the server inherits the overlay. The default background
+service is shared and does not see it.
+
+The launcher runs Bun **1.4.4** (`packageManager` in the root `package.json`) through
+`bunx`. Under Bun 1.3.x, resolve errors are not `instanceof Error`, so upstream's plugin host
+fails to load any local plugin directory.
+
+## How it plugs in ([`src/plugin.ts`](src/plugin.ts))
+
+| Hook | Purpose |
+|---|---|
+| `aisdk` `sdk` | Maps the four config package names to our `LanguageModelV3` factories. It runs before the host's npm loader, so nothing is fetched from the registry. It restores cdp-web's `timeout` (seconds), which the host otherwise reserves as a whole-request timeout in ms. |
+| `session` `model.request` | Sends the session ID as `x-opencode-session-id`. One model instance serves every session, so cdp-web binds tabs per call and persists the Copilot conversation ref and token totals in `<state>/cdp-web-sessions/` ([`session-store.ts`](src/cdp-web/session-store.ts)). |
+| `shell` `create.before` | Ambient `PYTHON_VENV`: puts the venv `Scripts`/`bin` on PATH, using the existing `Path` casing, and sets `VIRTUAL_ENV`. |
+| setup cleanup | Releases this process's cdp-web tab claims on a clean exit. |
+
+## Logs
+
+Providers run outside the host's Effect logger and append to
+`<xdgData>/opencode/log/personal-providers.log`. Lines keep the `service=<name>` shape
+(`service=cdp-web`, `service=shim`, `service=servicenow`).
+
+## Docs
+
+- [`docs/providers/cdp-web.md`](docs/providers/cdp-web.md): root causes for ServiceNow
+  template stripping, PowerShell quoting, tool-call JSON repair, Copilot HTML, the Word
+  engine, SignalR, selectors and reauth. Read it before debugging these providers.
+- [`src/servicenow/INSTANCE-SETUP.md`](src/servicenow/INSTANCE-SETUP.md),
+  [`src/servicenow/AGENTS.md`](src/servicenow/AGENTS.md)
+
+## Dropped from `personal-edits` (upstream covers them)
+
+- Spawner exit/close hang fix and process drain: upstream settles on `close` and discards
+  output from detached descendants 1s after exit (`util/src/cross-spawn-spawner.ts`).
+- Shell tool and `!` command edits: rewritten upstream as tracked background shells.
+- Lumen advertise-time deny filter: upstream hides wholly-denied tools (`core/src/tool.ts`).
+- `compaction-reframe.ts` plugin: upstream replays summaries as a user-side
+  `<conversation-checkpoint>`.
+
+## Not ported
+
+- The `opencode sidecar` subcommand. Run `bun run sidecar` from this package instead. A
+  supervisor that expects the compiled subcommand, such as Lumen Lite, needs repointing.

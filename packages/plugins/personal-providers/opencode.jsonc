@@ -1,0 +1,7 @@
+{
+  // Overlay loaded via OPENCODE_CONFIG (see script/opencode-upgrade.ps1). It only
+  // registers this package as a plugin; provider entries stay in the shared
+  // ~/.config/opencode/opencode.jsonc so the personal-edits build keeps working.
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": ["./"]
+}
