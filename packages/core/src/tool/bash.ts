@@ -61,16 +61,36 @@ const defaultShell = () => (process.platform === "win32" ? (process.env.COMSPEC 
 // bin/Scripts on PATH and VIRTUAL_ENV set, exactly as if it were activated.
 //
 // No-op when PYTHON_VENV is unset, so this is inert for non-Python projects.
+// Expand %VAR% (Windows) / $VAR (POSIX) tokens using the current environment.
+// The PYTHON_VENV user var may be stored as a REG_EXPAND_SZ (e.g.
+// "%userprofile%\\Documents\\venv313") and can arrive unexpanded depending on
+// how the process was launched; an unexpanded value would make the injected
+// bin dir a bogus literal path that silently doesn't exist.
+const expandEnvTokens = (value: string): string => {
+  let out = value.replace(/%([^%]+)%/g, (whole, name) => process.env[name] ?? whole)
+  out = out.replace(/\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?/g, (whole, name) => process.env[name] ?? whole)
+  return out
+}
+
 const venvEnv = (): Record<string, string | undefined> | undefined => {
-  const root = process.env["PYTHON_VENV"]
-  if (!root) return undefined
+  const raw = process.env["PYTHON_VENV"]
+  if (!raw) return undefined
+  const root = expandEnvTokens(raw)
   const win = process.platform === "win32"
   const binDir = path.join(root, win ? "Scripts" : "bin")
   const sep = win ? ";" : ":"
-  const currentPath = process.env["PATH"] ?? process.env["Path"] ?? ""
+  // CRITICAL (Windows): the spawner merges as { ...process.env, ...ourEnv }.
+  // On a native Windows launch the inherited key is usually "Path", not "PATH".
+  // If we write a differently-cased "PATH" we end up with BOTH keys in the child
+  // env, and CreateProcess resolves the collision ambiguously (the original
+  // system "Path" tends to win) — so our venv prepend is silently ignored and
+  // `python` falls back to the system interpreter. Write to the EXACT existing
+  // key casing so there is a single PATH entry.
+  const pathKey = Object.keys(process.env).find((k) => k.toLowerCase() === "path") ?? "PATH"
+  const currentPath = process.env[pathKey] ?? ""
   return {
     VIRTUAL_ENV: root,
-    PATH: currentPath ? `${binDir}${sep}${currentPath}` : binDir,
+    [pathKey]: currentPath ? `${binDir}${sep}${currentPath}` : binDir,
   }
 }
 

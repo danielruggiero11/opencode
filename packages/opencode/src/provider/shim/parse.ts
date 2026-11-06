@@ -1,3 +1,13 @@
+import { stripZeroWidth } from "./braces"
+import { repairJsonLines, reconstructToolCalls } from "./repair"
+import { Log } from "@opencode-ai/core/util/log"
+
+// Parse failures used to be completely silent: an unrecoverable call was
+// dropped and surfaced as prose with nothing written anywhere, so the only
+// evidence was the user seeing raw JSON in the TUI. Log at ERROR (matching the
+// cdp-web convention) so `service=shim` is greppable regardless of level.
+const log = Log.create({ service: "shim" })
+
 // Response parsing for the text-based tool-calling shim.
 //
 // The underlying providers (ServiceNow Now Assist, Power Automate, ...) are
@@ -53,11 +63,23 @@ function trySingleToolCall(s: string): ToolCall | null {
   return null
 }
 
-export function parseResponse(raw: string, thinking?: string): ParsedResponse {
+// `repair` is internal: stage 1 below re-enters this function with the repaired
+// text and must NOT re-run the ladder, or an unrecoverable payload logs once per
+// level of recursion and reports the same failure several times.
+export function parseResponse(raw: string, thinking?: string, repair = true): ParsedResponse {
   // Defensive: ensure raw is always a string even if upstream typing is bypassed
   if (typeof raw !== "string") {
     raw = raw != null ? JSON.stringify(raw) : ""
   }
+
+  // Zero-width chars MUST be stripped before any JSON.parse. deTemplateBraces
+  // (braces.ts) inserts U+200B between doubled braces on the way out, so a tool
+  // call ends `}<ZWSP>}`. Brace counting is unaffected (ZWSP is neither brace nor
+  // quote) but JSON permits only space/tab/LF/CR as whitespace, so JSON.parse
+  // rejects the balanced slice and every structured path misses — silently
+  // demoting a complete call into the `_truncated` fallback below. Every shim
+  // provider funnels through here, so this is the one correct chokepoint.
+  raw = stripZeroWidth(raw)
 
   // Try the full response as a single tool call first
   const fromFull = trySingleToolCall(raw)
@@ -99,21 +121,24 @@ export function parseResponse(raw: string, thinking?: string): ParsedResponse {
       }
       if (found) continue
 
-      // Truncated tool call — try regex extraction as last resort
+      // Last-resort recovery for a genuinely truncated tool call. Two rules,
+      // both learned from a real failure where three complete `write` calls
+      // were silently destroyed here:
+      //  1. Bound `input` by brace balance, never a greedy `[\s\S]*` run to
+      //     end-of-text — that swallows any following tool call on the turn.
+      //  2. Emit ONLY when `input` parses. Previously an unparseable input was
+      //     replaced with `{_truncated, _raw}`, which still emitted the call and
+      //     then failed tool validation as `Missing key at ["content"]` —
+      //     blaming the model for what was a parser bug, with the real payload
+      //     discarded into a 500-char `_raw`. An unrecoverable call is dropped
+      //     so the response falls through and surfaces as text instead.
       const nameMatch = accumulated.match(/"name"\s*:\s*"([^"]+)"/)
       const idMatch = accumulated.match(/"id"\s*:\s*"([^"]+)"/)
-      const inputMatch = accumulated.match(/"input"\s*:\s*(\{[\s\S]*)/)
-      if (nameMatch && idMatch) {
-        let inputStr = "{}"
-        if (inputMatch) {
-          const rawInput = inputMatch[1]
-          try {
-            JSON.parse(rawInput)
-            inputStr = rawInput
-          } catch {
-            inputStr = JSON.stringify({ _truncated: true, _raw: rawInput.slice(0, 500) })
-          }
-        }
+      const inputKeyIdx = accumulated.search(/"input"\s*:\s*\{/)
+      // No `input` key at all is legitimate: a tool invoked with no arguments.
+      const inputStr =
+        inputKeyIdx < 0 ? "{}" : extractBalancedJson(accumulated, accumulated.indexOf("{", inputKeyIdx))
+      if (nameMatch && idMatch && inputStr) {
         calls.push({ name: nameMatch[1], id: idMatch[1], input: inputStr })
       }
       i++
@@ -129,6 +154,38 @@ export function parseResponse(raw: string, thinking?: string): ParsedResponse {
     return { type: "tool_calls", calls: embeddedCalls, thinking, text: leadingProse(raw) }
   if (calls.length > 0) return { type: "tool_calls", calls, thinking, text: leadingProse(raw) }
 
+  // Nothing parsed as-is. Only escalate when the model clearly INTENDED a tool
+  // call: the marker AND a `name` field, which every real call carries. Prose
+  // that merely mentions `{"type":"tool_call"}` while discussing the protocol
+  // must stay prose — otherwise it burns repair work and logs a false alarm.
+  const intended = repair && /\{\s*"type"\s*:\s*"tool_call"/.test(raw) && /"name"\s*:\s*"/.test(raw)
+  if (!intended) return { type: "text", text: raw, thinking }
+
+  // Stage 1 — textual backslash repair. Fixes single-backslash Windows paths
+  // ("C:\Users\x\p.py"), the dominant `edit`/`write` failure on Windows, while
+  // leaving genuine escapes intact. Re-entered with `repair: false` so a failure
+  // here falls through to stage 2 instead of re-running the whole ladder.
+  const repaired = repairJsonLines(raw)
+  if (repaired !== raw) {
+    const afterRepair = parseResponse(repaired, thinking, false)
+    if (afterRepair.type === "tool_calls") {
+      log.error(`recovered ${afterRepair.calls.length} tool call(s) via backslash repair: ${afterRepair.calls.map((c) => c.name).join(", ")}`)
+      return afterRepair
+    }
+  }
+
+  // Stage 2 — field reconstruction. Re-encodes each value with JSON.stringify,
+  // so raw newlines and unescaped quotes inside a code body become valid JSON
+  // instead of being discarded.
+  const rebuilt = reconstructToolCalls(raw)
+  if (rebuilt.length > 0) {
+    log.error(`recovered ${rebuilt.length} tool call(s) via field reconstruction: ${rebuilt.map((c) => c.name).join(", ")}`)
+    return { type: "tool_calls", calls: rebuilt, thinking, text: leadingProse(raw) }
+  }
+
+  // Unrecoverable. Log the payload so the next occurrence is diagnosable from
+  // the log alone instead of requiring the user to paste the rendered prose.
+  log.error(`tool call intended but unrecoverable, surfacing as text (${raw.length} chars): ${raw.slice(0, 400)}`)
   return { type: "text", text: raw, thinking }
 }
 

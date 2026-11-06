@@ -19,6 +19,7 @@
 // never regress.
 import { describe, expect, test } from "bun:test"
 import { parseResponse } from "../../src/provider/cdp-web/parse"
+import { parseResponse as shimParseResponse } from "../../src/provider/shim/parse"
 
 // Parse a raw Copilot response and return the first tool call's decoded input
 // object, or null if no tool call was recovered.
@@ -82,6 +83,55 @@ describe("cdp-web parseResponse backslash repair", () => {
     test("plain input with no backslashes", () => {
       const raw = JSON.stringify({ type: "tool_call", name: "grep", id: "g1", input: { pattern: "meeting" } })
       expect(firstCallInput(raw)).toEqual({ pattern: "meeting" })
+    })
+  })
+
+  // Regression: deTemplateBraces (braces.ts) inserts U+200B between doubled
+  // braces, so a tool call ends `}<ZWSP>}`. Brace counting is unaffected, but
+  // JSON permits only space/tab/LF/CR as whitespace, so JSON.parse rejected the
+  // balanced slice and a COMPLETE call was demoted into the `_truncated`
+  // fallback — losing `content` and surfacing as `Missing key at ["content"]`.
+  // Three consecutive real `write` failures were traced to exactly this.
+  describe("Group C — zero-width sentinel must not destroy the call", () => {
+    const ZWSP = "\u200B"
+    const call = (id: string, sentinel: string) =>
+      '{"type":"tool_call","name":"write","id":"' +
+      id +
+      '","input":{"filePath":"C:\\\\x\\\\plan.md","content":"# Plan\\n\\n- one\\n"}' +
+      sentinel +
+      "}"
+
+    test("ZWSP sentinel still yields filePath and content", () => {
+      expect(firstCallInput(call("a", ZWSP))).toEqual({ filePath: "C:\\x\\plan.md", content: "# Plan\n\n- one\n" })
+    })
+
+    test("shim path (WS) handles the ZWSP sentinel too", () => {
+      const parsed = shimParseResponse(call("b", ZWSP))
+      expect(parsed.type).toBe("tool_calls")
+      if (parsed.type !== "tool_calls") return
+      expect(JSON.parse(parsed.calls[0].input)).toEqual({
+        filePath: "C:\\x\\plan.md",
+        content: "# Plan\n\n- one\n",
+      })
+    })
+
+    test("two ZWSP calls do not bleed into one another", () => {
+      const parsed = shimParseResponse(call("c", ZWSP) + "\n" + call("d", ZWSP))
+      expect(parsed.type).toBe("tool_calls")
+      if (parsed.type !== "tool_calls") return
+      expect(parsed.calls.map((c) => c.id)).toEqual(["c", "d"])
+      for (const c of parsed.calls) expect(Object.keys(JSON.parse(c.input))).toEqual(["filePath", "content"])
+    })
+
+    test("a genuinely truncated call is dropped, not emitted invalid", () => {
+      // Previously emitted `{_truncated,_raw}`, which failed tool validation
+      // as a misleading "missing key" instead of falling through as text.
+      const parsed = shimParseResponse('{"type":"tool_call","name":"write","id":"f","input":{"filePath":"C:\\\\x.md","content":"abc')
+      expect(parsed.type).toBe("text")
+    })
+
+    test("a no-argument tool call still parses", () => {
+      expect(firstCallInput('{"type":"tool_call","name":"todowrite","id":"g","input":{}' + ZWSP + "}")).toEqual({})
     })
   })
 })

@@ -28,6 +28,14 @@ export interface SessionState {
    * for the m365 engine (flat page, no OOPIF).
    */
   frameSessionId: string | null
+  /**
+   * Word engine only: the CDP sessionId of the WORD EDITOR frame (the OOPIF
+   * holding `#CopilotDAB`). Kept alongside frameSessionId because pane
+   * open/collapsed state is only observable from the PARENT — the taskpane is
+   * collapsed to width 0 by the editor, and in-document geometry inside the
+   * taskpane cannot see its own host iframe's box. Null until resolved.
+   */
+  shellSessionId: string | null
   /** Whether the conversation has been initialized (new chat opened, effort set) */
   initialized: boolean
   /**
@@ -88,6 +96,7 @@ export function createSession(fingerprint: string, temporary = true): SessionSta
     client: null,
     targetId: null,
     frameSessionId: null,
+    shellSessionId: null,
     initialized: false,
     resumeInPlace: false,
     turnCount: 0,

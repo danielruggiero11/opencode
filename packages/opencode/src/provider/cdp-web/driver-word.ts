@@ -37,6 +37,19 @@ export const COPILOT_COMPOSER_ID = "m365-chat-editor-target-element"
 /**
  * JS expression (truthy on match) used with client.waitForFrameSession to find
  * the Copilot OOPIF: the frame whose document holds the BizChat composer.
+ *
+ * Existence-only ON PURPOSE. Word preloads the taskpane
+ * (`taskpane.html?preload=1`, `IsCopilotPreloaded:"true"`) with the composer
+ * already in the DOM while the pane is still collapsed, so this matches a hidden
+ * frame too — that is correct for *finding* the frame, and wrong for deciding
+ * whether the pane is open. Use `wordPaneOpen()` for the latter.
+ *
+ * Do NOT try to detect collapse from in here. An element's `offsetParent` /
+ * `getClientRects()` are computed within its OWN document, and the pane is
+ * collapsed by the PARENT (the editor shrinks the containing iframe to width 0).
+ * Verified live (Oct 6 2026): with the sidebar shut, a visibility-strict version
+ * of this probe still returned true — in-document geometry cannot see an
+ * ancestor iframe's box.
  */
 export const COPILOT_FRAME_PROBE = `!!document.querySelector('#${COPILOT_COMPOSER_ID}')`
 
@@ -100,26 +113,88 @@ export async function waitForWordShell(client: CDPClient, timeoutMs = 60_000): P
 }
 
 /**
- * Open the BizChat "Chat with Copilot" side panel by clicking `#CopilotDAB`
- * INSIDE the Word editor frame (`shellSid`). We deliberately use `#CopilotDAB`
- * and IGNORE "Edit with Copilot" (`#CopilotDraftInDocument-Floatie`) — the
- * parking doc exists only for Word's token allocation; we don't need
- * document-aware responses. Returns true if a button was clicked.
+ * Is the Copilot side panel actually EXPANDED?
+ *
+ * Must be evaluated in the Word editor frame (`shellSid`), not the taskpane —
+ * the pane is collapsed by the parent, and the taskpane's own document cannot
+ * observe its host iframe's box.
+ *
+ * The signal is WIDTH, not visibility. Verified live with the sidebar shut
+ * (Oct 6 2026): the taskpane iframe and both `WACTaskPaneContainer*` wrappers
+ * all report `visible:true` with a box of `0x796` — full height, zero width.
+ * Open is ~380 (`DefaultPaneWidth:"380"` in the host settings). So anything
+ * narrower than a small threshold is collapsed.
  */
-export async function openCopilotPane(client: CDPClient, shellSid: string): Promise<boolean> {
-  const clicked = await client.evaluate(
+export async function wordPaneOpen(client: CDPClient, shellSid: string): Promise<boolean> {
+  const w = await client.evaluate(
     `
     (() => {
-      const btn = document.querySelector('#CopilotDAB')
-        || document.querySelector('[aria-label="Chat with Copilot"]');
-      if (!btn) return false;
-      btn.click();
-      return true;
+      const f = [...document.querySelectorAll('iframe')]
+        .find((el) => (el.src || '').includes('resources.office.net'));
+      if (f) return Math.round(f.getBoundingClientRect().width);
+      const c = document.querySelector('#TaskPaneContentAppForOfficePanel0')
+        || document.querySelector('.WACTaskPaneContainer');
+      return c ? Math.round(c.getBoundingClientRect().width) : 0;
     })()
   `,
     shellSid,
   )
-  return clicked === true
+  return typeof w === "number" && w > 80
+}
+
+/**
+ * Open the BizChat "Chat with Copilot" side panel by clicking `#CopilotDAB`
+ * INSIDE the Word editor frame (`shellSid`). We deliberately use `#CopilotDAB`
+ * and IGNORE "Edit with Copilot" (`#CopilotDraftInDocument-Floatie") — the
+ * parking doc exists only for Word's token allocation; we don't need
+ * document-aware responses.
+ *
+ * IMPORTANT: wait for the button to be LAID OUT before clicking. Word defers
+ * ribbon layout (`DeferRibbonToInteractivityReadyInMWeb` flight), so
+ * `#CopilotDAB` exists in the DOM at `0x0` for a while after the frame is
+ * otherwise ready. Verified live (Oct 6 2026): the same selector in the same
+ * frame measured `0,0 0x0` on one pass and `1844,844 44x44` moments later — a
+ * `.click()` on the zero-box node silently does nothing while still returning
+ * success, which is exactly why the pane never expanded.
+ *
+ * Returns true only once the pane is actually expanded.
+ */
+export async function openCopilotPane(client: CDPClient, shellSid: string): Promise<boolean> {
+  if (await wordPaneOpen(client, shellSid)) return true
+
+  const deadline = Date.now() + 20_000
+  while (Date.now() < deadline) {
+    const state = await client.evaluate(
+      `
+      (() => {
+        const btn = document.querySelector('#CopilotDAB')
+          || document.querySelector('[aria-label="Chat with Copilot"]')
+          || document.querySelector('#dabButton');
+        if (!btn) return 'absent';
+        const r = btn.getBoundingClientRect();
+        if (r.width < 4 || r.height < 4) return 'unlaid';
+        btn.click();
+        return 'clicked';
+      })()
+    `,
+      shellSid,
+    )
+    if (state === "clicked") {
+      // Pane expansion is animated; poll rather than assume.
+      for (let i = 0; i < 12; i++) {
+        await sleep(500)
+        if (await wordPaneOpen(client, shellSid)) {
+          dlog("[cdp-web word] Copilot pane expanded")
+          return true
+        }
+      }
+      dlog("[cdp-web word] clicked #CopilotDAB but pane did not expand — retrying")
+    } else {
+      dlog(`[cdp-web word] #CopilotDAB ${state} (ribbon not laid out yet) — waiting`)
+    }
+    await sleep(1000)
+  }
+  return await wordPaneOpen(client, shellSid)
 }
 
 /**
@@ -132,9 +207,12 @@ export async function openCopilotPane(client: CDPClient, shellSid: string): Prom
  */
 export async function resolveCopilotFrame(client: CDPClient, shellSid: string, timeoutMs = 30_000): Promise<string | null> {
   const deadline = Date.now() + timeoutMs
-  // Maybe the pane was already open (composer frame already present).
+  // Only short-circuit when the pane is ACTUALLY EXPANDED. The preloaded
+  // taskpane satisfies COPILOT_FRAME_PROBE with the sidebar shut, so returning
+  // on the probe alone skipped the pane-open click entirely — the prompt then
+  // sent into a collapsed pane and no reply was ever readable.
   let sid = await client.findFrameSession(COPILOT_FRAME_PROBE)
-  if (sid) return sid
+  if (sid && (await wordPaneOpen(client, shellSid))) return sid
 
   while (Date.now() < deadline) {
     const opened = await openCopilotPane(client, shellSid).catch(() => false)
@@ -182,8 +260,19 @@ export async function resolveCopilotFrame(client: CDPClient, shellSid: string, t
  * survives new-chat re-renders and covers a socket created after injection. It
  * MUST be installed before the first sendPrompt of the session.
  */
+/**
+ * Whether the surface masquerade is active. Default ON; set CDP_WORD_MASK_SURFACE
+ * to 0/false/no/off to opt out. Mirrors `htmlEscapeEnabled` in html-escape.ts.
+ */
+function maskSurfaceEnabled(): boolean {
+  const v = process.env["CDP_WORD_MASK_SURFACE"]
+  if (v === undefined) return true
+  const s = v.trim().toLowerCase()
+  return !(s === "" || s === "0" || s === "false" || s === "no" || s === "off")
+}
+
 export async function installEnvelopeRewrite(client: CDPClient, frameSid: string): Promise<boolean> {
-  // EXPERIMENTAL surface masquerade (env-gated, default OFF).
+  // Surface masquerade (env-gated, default ON — see maskSurfaceEnabled).
   //
   // Neutralizing `gpts` (WordDraftingAgent → bizchat-as-gpt-scenario) + forcing
   // Claude_Opus fixed the *explicit* agent persona, but the outgoing envelope
@@ -199,14 +288,32 @@ export async function installEnvelopeRewrite(client: CDPClient, frameSid: string
   // turns and produces the "I'm running under a different environment" refusal
   // that resending instructions cannot beat. This rewrites the whole cluster to
   // the officeweb values so no Word surface identity remains to fall back to.
-  // Set CDP_WORD_MASK_SURFACE=1 to enable. Billing caveat: billing is believed
-  // to follow the connection's access token (Word allocation), not this `source`
-  // string — verify token spend when A/B-testing this on.
-  const maskSurface = !!process.env["CDP_WORD_MASK_SURFACE"]
+  // Enabled by DEFAULT. Set CDP_WORD_MASK_SURFACE=0 (or false/no/off) to disable
+  // and fall back to the Word host identity, e.g. to A/B the behavior. Billing
+  // caveat: billing is believed to follow the connection's access token (Word
+  // allocation), not this `source` string — verify token spend if that matters.
+  const maskSurface = maskSurfaceEnabled()
   const patch = `
     (() => {
-      if (window.__cdpEnvRewrite) return 'already';
-      const MASK = ${maskSurface ? "true" : "false"};
+      // Config lives on the window and is refreshed on EVERY install so that
+      // flipping the env toggle between runs takes effect immediately. Baking it
+      // in as a literal inside the send closure (behind a boolean guard) meant a
+      // tab left open from a prior run — we never close tabs, and a prototype
+      // patch survives new chats AND opencode restarts — kept applying the OLD
+      // flag forever. The send handler reads the live cfg instead.
+      const VERSION = 2;
+      window.__cdpEnvWordCfg = { mask: ${maskSurface ? "true" : "false"} };
+      // Correct patch version already installed — the cfg refresh above is
+      // enough to update the live send handler.
+      if (window.__cdpEnvRewrite === VERSION) return 'updated-cfg';
+      // A prior version (or the old boolean-guarded build) may have wrapped send
+      // without saving the original. Restore it if we have it; otherwise the tab
+      // needs a reload to unwrap.
+      if (typeof window.__cdpEnvWordOrigSend === "function") {
+        WebSocket.prototype.send = window.__cdpEnvWordOrigSend;
+      } else if (window.__cdpEnvRewrite) {
+        return 'stale-needs-reload';
+      }
       const RS = String.fromCharCode(30); // SignalR record separator (\\x1e)
       const NEUTRAL_GPT = {
         id: "bizchat-as-gpt-scenario",
@@ -216,7 +323,10 @@ export async function installEnvelopeRewrite(client: CDPClient, frameSid: string
         },
       };
       const origSend = WebSocket.prototype.send;
+      window.__cdpEnvWordOrigSend = origSend;
       WebSocket.prototype.send = function (data) {
+        const cfg = window.__cdpEnvWordCfg || {};
+        const MASK = !!cfg.mask;
         try {
           if (typeof data === "string" && data.indexOf('"target":"chat"') !== -1) {
             const parts = data.split(RS).filter(Boolean);
@@ -268,7 +378,7 @@ export async function installEnvelopeRewrite(client: CDPClient, frameSid: string
         } catch (e) { /* fall through: never break the send */ }
         return origSend.call(this, data);
       };
-      window.__cdpEnvRewrite = true;
+      window.__cdpEnvRewrite = VERSION;
       return 'installed';
     })()
   `
@@ -277,7 +387,10 @@ export async function installEnvelopeRewrite(client: CDPClient, frameSid: string
     return null
   })
   dlog(`[cdp-web word] envelope rewrite: ${result} (maskSurface=${maskSurface})`)
-  return result === "installed" || result === "already"
+  if (result === "stale-needs-reload") {
+    dlog("[cdp-web word] envelope rewrite: old patch build wrapped send without saving the original — reload the Word tab to pick up the current config")
+  }
+  return result === "installed" || result === "updated-cfg"
 }
 
 /**
@@ -364,4 +477,248 @@ export async function wordOpenTempChat(client: CDPClient): Promise<boolean> {
   }
   dlog(`[cdp-web word] wordOpenTempChat: temp menuitem ${clicked} — falling back to plain new chat`)
   return await wordOpenNewChat(client)
+}
+
+/**
+ * Select a real model in the Word Copilot pane (e.g. "Claude Opus").
+ *
+ * The pane's model picker is NOT the M365 `#gptModeSwitcher` / overflow-menu
+ * structure that `setEffort` drives — neither selector exists here. It is a
+ * Fluent CapabilityPicker nested in the `#moreButton` flyout, and every row is
+ * `role="option"` (NOT `menuitem`/`menuitemradio`), which is why role-filtered
+ * queries and `clickRadioItem` both miss it entirely. Verified live (Oct 6 2026):
+ *
+ *   [role="menu"]
+ *     div#m365-menurNN role=option aria-haspopup=menu  -> "Auto" | "Claude" | "GPT"
+ *       (submenu) div role=option aria-selected=true|false
+ *                   -> "Claude Opus 5.5" | "Claude Sonnet 5"
+ *
+ * Three phases, since one sync evaluate can't wait for each popup to render.
+ * The family row is matched on its FIRST LINE only: once its submenu is open,
+ * that row's innerText becomes "Claude\nClaude Opus 5.5". The leaf is matched by
+ * PREFIX so the vendor's version suffix can drift ("Claude Opus 5.5" -> 6).
+ *
+ * Only the leaf rows carry `aria-selected`, so selection is verifiable — but
+ * nothing exposes the current model before the submenu is opened, so there is no
+ * cheap "already correct, skip" check.
+ *
+ * This is belt-and-braces with the SignalR `tone: "Claude_Opus"` stamp in
+ * `installEnvelopeRewrite`: the tone stamp alone does not reliably enable tool
+ * calling, so the UI must agree. Non-fatal — returns false and lets the turn
+ * proceed on whatever the pane had selected.
+ */
+export async function wordSelectModel(client: CDPClient, target = "Claude Opus"): Promise<boolean> {
+  const family = target.split(" ")[0]
+
+  // Wait for the picker trigger to EXIST AND BE LAID OUT. A freshly opened pane
+  // is still booting: #moreButton (and the role=option rows behind it) mount a
+  // beat later. Observed: on a cold pane every phase below returned 'not-found',
+  // this function logged and returned false, and the turn went out on Auto.
+  const ready = Date.now() + 25_000
+  let haveTrigger = false
+  while (Date.now() < ready) {
+    const st = await client.evaluate(`
+      (() => {
+        const more = document.getElementById('moreButton')
+          || document.querySelector('[aria-label="Open Copilot chats and more"]');
+        if (!more) return 'absent';
+        const r = more.getBoundingClientRect();
+        return (r.width < 4 || r.height < 4) ? 'unlaid' : 'ready';
+      })()
+    `)
+    if (st === "ready") {
+      haveTrigger = true
+      break
+    }
+    await sleep(700)
+  }
+  if (!haveTrigger) {
+    dlog("[cdp-web word] wordSelectModel: #moreButton never became ready — leaving model as-is")
+    return false
+  }
+
+  // Up to 3 attempts: a cold pane can mount the trigger before the option rows.
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    if (await wordSelectModelOnce(client, family, target)) return true
+    dlog(`[cdp-web word] wordSelectModel: attempt ${attempt} did not stick — retrying`)
+    // Leave the flyout shut between attempts so phase 1 starts from a known state.
+    await wordShutPicker(client)
+    await sleep(1200)
+  }
+  dlog(`[cdp-web word] wordSelectModel: could not select "${target}" — turn will use whatever the pane has`)
+  return false
+}
+
+/** Count of currently visible picker rows. The only trustworthy open/shut signal. */
+const WORD_VISIBLE_OPTIONS = `
+  [...document.querySelectorAll('[role="option"]')]
+    .filter((e) => e.offsetParent || e.getClientRects().length).length
+`
+
+/**
+ * Open the #moreButton flyout and wait until its rows are actually rendered.
+ *
+ * Do NOT drive this off `aria-expanded` alone plus a fixed sleep. Verified live
+ * (probe 11): clicking a FAMILY row does not close the flyout, it expands a
+ * submenu (even "Auto" has children: Quick Response / Think Deeper), so the
+ * flyout can already be open on a submenu when we arrive. Only LEAF selection
+ * closes it. And after a close+reopen the rows need well over 900ms to re-render,
+ * which is exactly how a fixed-sleep version produced spurious 'not-found'.
+ */
+async function wordOpenPicker(client: CDPClient): Promise<boolean> {
+  const deadline = Date.now() + 12_000
+  while (Date.now() < deadline) {
+    if ((await client.evaluate(WORD_VISIBLE_OPTIONS)) > 0) return true
+    const r = await client.evaluate(`
+      (() => {
+        const more = document.getElementById('moreButton')
+          || document.querySelector('[aria-label="Open Copilot chats and more"]');
+        if (!more) return 'no-trigger';
+        more.click();
+        return 'clicked';
+      })()
+    `)
+    if (r === "no-trigger") return false
+    await sleep(900)
+  }
+  return (await client.evaluate(WORD_VISIBLE_OPTIONS)) > 0
+}
+
+/** Wait for a leaf row matching `target` (prefix, single-line) to be rendered. */
+async function wordWaitLeaf(client: CDPClient, target: string): Promise<boolean> {
+  const expr = `
+    (() => {
+      const WANT = ${JSON.stringify(target)};
+      for (const el of document.querySelectorAll('[role="option"]')) {
+        if (!el.offsetParent && el.getClientRects().length === 0) continue;
+        const t = (el.innerText || el.textContent || '').trim();
+        if (t.startsWith(WANT) && !t.includes('\\n')) return true;
+      }
+      return false;
+    })()
+  `
+  const deadline = Date.now() + 8_000
+  while (Date.now() < deadline) {
+    if ((await client.evaluate(expr)) === true) return true
+    await sleep(400)
+  }
+  return false
+}
+
+/** Close the flyout, confirming by row disappearance rather than by attribute. */
+async function wordShutPicker(client: CDPClient): Promise<void> {
+  for (let i = 0; i < 4; i++) {
+    if ((await client.evaluate(WORD_VISIBLE_OPTIONS)) === 0) return
+    await client
+      .evaluate(`(() => { const m = document.getElementById('moreButton'); if (m) m.click(); return 1; })()`)
+      .catch(() => {})
+    await sleep(700)
+  }
+}
+
+/** One open->family->leaf->verify pass. Returns true only if verified selected. */
+async function wordSelectModelOnce(client: CDPClient, family: string, target: string): Promise<boolean> {
+  // Phase 1: flyout open with rows rendered.
+  if (!(await wordOpenPicker(client))) {
+    dlog("[cdp-web word] wordSelectModel: picker rows never appeared — leaving model as-is")
+    return false
+  }
+
+  // Phase 2: open the family submenu ("Claude"). First-line match.
+  const fam = await client.evaluate(`
+    (() => {
+      const WANT = ${JSON.stringify(family)};
+      for (const el of document.querySelectorAll('[role="option"]')) {
+        if (!el.offsetParent && el.getClientRects().length === 0) continue;
+        const first = (el.innerText || el.textContent || '').trim().split('\\n')[0].trim();
+        if (first === WANT) {
+          el.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+          el.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
+          el.click();
+          return 'clicked';
+        }
+      }
+      return 'not-found';
+    })()
+  `)
+  if (fam !== "clicked") {
+    dlog(`[cdp-web word] wordSelectModel: family row "${family}" ${fam} — leaving model as-is`)
+    return false
+  }
+  // Wait for the submenu to actually render the leaf, rather than sleeping a
+  // guessed interval. Probe 11 showed a close+reopen can take well over 900ms.
+  if (!(await wordWaitLeaf(client, target))) {
+    dlog(`[cdp-web word] wordSelectModel: leaf "${target}" never rendered — leaving model as-is`)
+    return false
+  }
+
+  // Phase 3: pick the leaf by prefix, so a version bump still matches.
+  const leaf = await client.evaluate(`
+    (() => {
+      const WANT = ${JSON.stringify(target)};
+      for (const el of document.querySelectorAll('[role="option"]')) {
+        if (!el.offsetParent && el.getClientRects().length === 0) continue;
+        const t = (el.innerText || el.textContent || '').trim();
+        if (t.startsWith(WANT) && !t.includes('\\n')) {
+          el.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+          el.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
+          el.click();
+          return 'clicked:' + t.slice(0, 40);
+        }
+      }
+      return 'not-found';
+    })()
+  `)
+  if (typeof leaf !== "string" || !leaf.startsWith("clicked")) {
+    dlog(`[cdp-web word] wordSelectModel: leaf "${target}" ${leaf} — leaving model as-is`)
+    return false
+  }
+  await sleep(1200)
+  dlog(`[cdp-web word] wordSelectModel: ${leaf}`)
+
+  // Phase 4: VERIFY. A click that lands on a half-booted picker can report
+  // success and still leave the pane on Auto (observed: cold pane -> turn sent
+  // on Auto with no tool calling). Re-open the flyout + family submenu and read
+  // `aria-selected` on the leaf, which probe 5 confirmed the picker exposes.
+  // Selecting a leaf closes the flyout, so this genuinely needs a fresh open.
+  if (!(await wordOpenPicker(client))) {
+    dlog("[cdp-web word] wordSelectModel: could not reopen picker to verify")
+    return false
+  }
+  await client
+    .evaluate(`
+      (() => {
+        const WANT = ${JSON.stringify(family)};
+        for (const el of document.querySelectorAll('[role="option"]')) {
+          if (!el.offsetParent && el.getClientRects().length === 0) continue;
+          const first = (el.innerText || el.textContent || '').trim().split('\\n')[0].trim();
+          if (first === WANT) { el.click(); return 1; }
+        }
+        return 0;
+      })()
+    `)
+    .catch(() => {})
+  await wordWaitLeaf(client, target)
+  const verified = await client.evaluate(`
+    (() => {
+      const WANT = ${JSON.stringify(target)};
+      for (const el of document.querySelectorAll('[role="option"]')) {
+        if (!el.offsetParent && el.getClientRects().length === 0) continue;
+        const t = (el.innerText || el.textContent || '').trim();
+        if (t.startsWith(WANT) && !t.includes('\\n')) return el.getAttribute('aria-selected') === 'true';
+      }
+      return 'leaf-gone';
+    })()
+  `)
+
+  // The verification pass left the flyout open; make sure it is really shut so
+  // the composer isn't left occluded for the subsequent sendPrompt.
+  await wordShutPicker(client)
+
+  if (verified !== true) {
+    dlog(`[cdp-web word] wordSelectModel: verification failed (aria-selected=${verified})`)
+    return false
+  }
+  dlog(`[cdp-web word] wordSelectModel: verified "${target}" selected`)
+  return true
 }

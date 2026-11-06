@@ -101,5 +101,19 @@ targets output-size failures. It is the wrong remedy for a timeout — the reque
 killed mid-generation, not rejected for size — and it lengthens the input, so timeouts
 replay the original prompt verbatim with a longer, escalating backoff.
 
+### `constrainRetryPrompt`
+
+The suffix is per-instance, gated by the `constrainRetryPrompt` provider option in
+`opencode.jsonc` (overridable per model, like `capabilityId`). It is an **opt-out**:
+omitting it keeps the suffix, and only an explicit `false` disables it.
+
+When `false`, `retry` / `empty` resend the prompt verbatim — the retry ladder, attempt
+count, and backoff are unchanged, so the auto-resend still happens. Yokohama-era
+instances needed the nudge; current instances do not and behave better without it.
+
+Note the asymmetry this creates: with the suffix off, attempts 2 and 3 are byte-identical
+to attempt 1, so a genuine output-size failure has no mitigation left and will simply
+exhaust the ladder.
+
 If all three attempts fail, the thrown error message branches on the last failure so a
 timeout is not misreported as an output-size problem.

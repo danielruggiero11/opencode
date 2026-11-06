@@ -270,7 +270,15 @@ export const make = Effect.gen(function* () {
       proc.on("error", (err) => {
         resume(Effect.fail(toPlatformError("spawn", err, command)))
       })
+      // Settle on whichever of exit/close fires first. On Windows, Bun can emit
+      // only "close" (never "exit") for a Git Bash shell after taskkill, so an
+      // exit-only listener leaves kill() and every timeout/abort waiting forever.
+      // "exit" still wins when it arrives first, so grandchildren holding the
+      // pipes open don't delay completion.
       proc.on("exit", (...args) => {
+        Deferred.doneUnsafe(signal, Exit.succeed(args))
+      })
+      proc.on("close", (...args) => {
         Deferred.doneUnsafe(signal, Exit.succeed(args))
       })
       proc.on("spawn", () => {

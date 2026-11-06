@@ -35,6 +35,10 @@ export interface ServiceNowConfig {
   readonly username: string
   readonly password: string
   readonly capabilityId: string
+  // Whether a transient/empty retry appends the output-constraint suffix to the
+  // resent prompt. Yokohama-era instances need it; current instances do not and
+  // are better served by a verbatim resend. Defaults to true.
+  readonly constrainRetryPrompt: boolean
   readonly fetch?: typeof globalThis.fetch
 }
 
@@ -54,7 +58,7 @@ function isTimeout(message: string) {
 // Everything else (prompt serialization, tool-call parsing, streaming) is
 // handled by the shared shim base class.
 function createTransport(config: ServiceNowConfig): ShimTransport {
-  const { instanceURL, username, password, capabilityId } = config
+  const { instanceURL, username, password, capabilityId, constrainRetryPrompt } = config
   const fetchFn = config.fetch ?? globalThis.fetch
   const credentials = Buffer.from(`${username}:${password}`).toString("base64")
   const endpoint = `${instanceURL}/api/now/oneextend/scripted/setup_and_execute`
@@ -206,13 +210,14 @@ function createTransport(config: ServiceNowConfig): ShimTransport {
 
     // A platform timeout is retried with the prompt unchanged and a longer backoff: the
     // request was killed mid-generation, not rejected for size, so constraining output is
-    // the wrong remedy. Empty/transient failures still get the output constraint.
+    // the wrong remedy. Empty/transient failures get the output constraint only when the
+    // instance opts in via constrainRetryPrompt — otherwise they resend verbatim.
     const constrainedPrompt =
       prompt +
-      "you are trying to do too much at once. you need to limit your output tokens and give me just the next action to take"
+      "\n\nyou are trying to do too much at once. you need to limit your output tokens and give me just the next action to take"
 
     const nextPrompt = (previous: "retry" | "empty" | "timeout") =>
-      previous === "timeout" ? prompt : constrainedPrompt
+      previous === "timeout" || !constrainRetryPrompt ? prompt : constrainedPrompt
     const backoffMs = (previous: "retry" | "empty" | "timeout", attempt: number) =>
       previous === "timeout" ? attempt * 5000 : 3000
 
@@ -256,6 +261,7 @@ export function createServiceNow(
     username?: unknown
     password?: unknown
     capabilityId?: unknown
+    constrainRetryPrompt?: unknown
     fetch?: unknown
   },
 ) {
@@ -268,6 +274,9 @@ export function createServiceNow(
     // per-model value arrives here through the getModel loader in provider.ts,
     // which forwards the merged { ...provider.options, ...model.options }.
     capabilityId: String(opts.capabilityId ?? ""),
+    // Opt-out, per instance: only an explicit `false` disables the suffix, so
+    // instances that omit the field keep the legacy constrained-retry behavior.
+    constrainRetryPrompt: opts.constrainRetryPrompt !== false,
     fetch: typeof opts.fetch === "function" ? (opts.fetch as typeof globalThis.fetch) : undefined,
   }
 
@@ -277,7 +286,11 @@ export function createServiceNow(
   // own capability, so multiple models can run concurrently.
   const modelFor = (modelId: string, options?: Record<string, unknown>): LanguageModelV3 => {
     const capabilityId = String((options?.capabilityId as string | undefined) ?? baseConfig.capabilityId)
-    const transport = createTransport({ ...baseConfig, capabilityId })
+    const constrainRetryPrompt =
+      options?.constrainRetryPrompt !== undefined
+        ? options.constrainRetryPrompt !== false
+        : baseConfig.constrainRetryPrompt
+    const transport = createTransport({ ...baseConfig, capabilityId, constrainRetryPrompt })
     return new ShimLanguageModel(modelId, {
       provider: "servicenow",
       transport,

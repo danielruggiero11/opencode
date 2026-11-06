@@ -84,6 +84,13 @@ export async function checkAuth(client: CDPClient): Promise<boolean> {
 
 /**
  * Verify the composer is present (app is logged in and ready).
+ *
+ * NOTE: existence-only, with intentionally broad fallbacks. Do NOT use this to
+ * decide whether the Word Copilot pane is OPEN — it cannot tell. A
+ * visibility-strict variant was tried and removed: the pane is collapsed by the
+ * parent editor frame, which in-document geometry cannot observe. Worse, the
+ * `div[contenteditable="true"]` fallback below matches the Word editor canvas
+ * itself. Use `wordPaneOpen()` in driver-word.ts for pane state.
  */
 export async function checkComposer(client: CDPClient): Promise<boolean> {
   return await client.evaluate(`

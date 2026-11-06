@@ -2,6 +2,28 @@
 - The default branch in this repo is `dev`.
 - Local `main` ref may not exist; use `dev` or `origin/dev` for diffs.
 
+## Logs
+
+- Logs are NOT in this repo. The log directory is `Global.Path.log` (`packages/core/src/global.ts`), computed as `<xdgData>/opencode/log`.
+- On this Windows host that resolves to `C:\Users\<user>\.local\share\opencode\log` — NOT `%LOCALAPPDATA%`, NOT `%APPDATA%`, and NOT anywhere under the repo. Despite the `.local` segment, the path is home-relative, not repo-relative.
+- Set `XDG_DATA_HOME` to relocate it; it is unset by default.
+- One log file per process, named by start timestamp (`2026-10-05T133708.log`).
+- **Most of these files are 0 bytes and always will be.** Every process creates one at startup, but short-lived workers never write to it. Only one file per session actually accumulates.
+- Therefore: never pick the log by newest timestamp — you will almost always land on an empty stub. **Filter by size first**, then take the newest of what remains:
+
+  ```powershell
+  Get-ChildItem "$env:USERPROFILE\.local\share\opencode\log" -File |
+    Where-Object Length -gt 0 | Sort-Object LastWriteTime -Descending |
+    Select-Object -First 5 Name, Length, LastWriteTime
+  ```
+
+- A 0-byte file is usually a process that logged nothing, not a pending flush. Do not conclude logging is broken from empty files alone — check whether a non-empty file exists for the same session.
+- `cdp-web` diagnostics log at ERROR level regardless of severity, so provider tracing is greppable with `service=cdp-web`. The shared text-shim parser logs unrecoverable tool calls under `service=shim`.
+
+## Providers
+
+- Browser- and shim-based provider root causes (ServiceNow Controller template/brace stripping, PowerShell quoting, tool-call JSON repair, Copilot HTML sanitization, Word Online engine, SignalR frames, UI selectors, reauth fingerprint, `PYTHON_VENV` PATH casing) are documented in `specs/providers/cdp-web.md`. Read it before debugging those providers.
+
 ## Commits and PR Titles
 
 Use conventional commit-style messages and PR titles: `type(scope): summary`.

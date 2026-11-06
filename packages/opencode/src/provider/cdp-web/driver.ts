@@ -33,10 +33,12 @@ export { enableWsCapture, installEnvelopeRewriteM365, awaitResponseWs, beginResp
 export {
   waitForWordShell,
   openCopilotPane,
+  wordPaneOpen,
   resolveCopilotFrame,
   installEnvelopeRewrite,
   wordOpenNewChat,
   wordOpenTempChat,
+  wordSelectModel,
   COPILOT_FRAME_PROBE,
   COPILOT_COMPOSER_ID,
 } from "./driver-word"

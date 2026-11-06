@@ -377,18 +377,60 @@ export async function findCopilotTabs(port: number): Promise<CDPTarget[]> {
  */
 export async function findWordTabs(port: number): Promise<CDPTarget[]> {
   const targets = await listTargets(port)
-  return targets.filter((t) => {
-    if (t.type !== "page" || !t.webSocketDebuggerUrl) return false
-    const urlLower = (t.url || "").toLowerCase()
-    const titleLower = (t.title || "").toLowerCase()
-    return (
-      urlLower.includes("word.cloud.microsoft") ||
-      urlLower.includes("officeapps.live.com") ||
-      urlLower.includes("sharepoint.com") ||
-      urlLower.includes(".docx") ||
-      titleLower.includes(".docx")
-    )
-  })
+  return targets
+    .filter((t) => t.type === "page" && !!t.webSocketDebuggerUrl && wordTabScore(t) > 0)
+    .sort((a, b) => wordTabScore(b) - wordTabScore(a) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+}
+
+/**
+ * Rank a target as a Word-engine parking doc. 0 means "not a Word document tab".
+ *
+ * Ordering matters because `findUsableTab` takes the FIRST free candidate, and
+ * `//json` order is arbitrary — so without a rank the engine can bind a tab that
+ * has no Copilot pane and then burn `resolveCopilotFrame`'s full timeout.
+ *
+ * Two hazards this encodes, both observed on a real host:
+ *
+ * - A bare `sharepoint.com` substring match is far too broad: the OneDrive file
+ *   list, a site home page, and non-Word documents all match while hosting no
+ *   Copilot pane at all. Require actual Word-document evidence instead.
+ * - Several tabs can point at the SAME document, one per mode. An editable
+ *   `action=edit` tab is drivable; a stale `action=default`/view tab is not
+ *   reliably so. Prefer edit, and treat read-only modes as a last resort.
+ *
+ * A real tab looks like:
+ *   .../_layouts/15/doc2.aspx?sourcedoc={GUID}&file=Copilot.docx&action=edit
+ */
+function wordTabScore(t: CDPTarget): number {
+  const url = (t.url || "").toLowerCase()
+  const title = (t.title || "").toLowerCase()
+
+  // Reject sibling Office types FIRST. `/_layouts/15/doc2.aspx` is the shared
+  // SharePoint Office viewer: Word, Excel and PowerPoint all use the same path
+  // and the same `action=edit`, differing only in the `:w:` / `:x:` / `:p:`
+  // segment and the file extension. Without this, an Excel tab scores exactly
+  // like a Word tab, the engine binds a spreadsheet with no Copilot pane, and
+  // resolveCopilotFrame burns its full timeout.
+  if (/\.(xlsx?|xlsm|xlsb|pptx?|pptm|csv)(&|\?|$)/.test(url)) return 0
+  if (url.includes("/:x:/") || url.includes("/:p:/")) return 0
+  if (title.endsWith(".xlsx") || title.endsWith(".pptx")) return 0
+
+  // Positive Word evidence: a Word-specific host, or a named Word document.
+  const namesDoc = url.includes(".docx") || url.includes(".docm") || url.includes(".doc&") || title.endsWith(".docx")
+  const isWordHost = url.includes("word.cloud.microsoft") || url.includes("wordeditorframe.aspx")
+  // The generic Office viewer path only counts when it also names a Word doc or
+  // carries the Word `:w:` segment — never on the path alone.
+  const isWordViewer = (url.includes("/doc2.aspx") || url.includes("/doc.aspx")) && (namesDoc || url.includes("/:w:/"))
+  // officeapps.live.com also serves oauth/token endpoints — only count it when
+  // the URL also names a document, so a login page never scores as a Word tab.
+  const isOfficeApps = url.includes("officeapps.live.com") && (namesDoc || url.includes("/we/"))
+
+  if (!isWordHost && !isWordViewer && !isOfficeApps) return 0
+
+  // Mode preference: editable beats read-only beats unknown.
+  if (url.includes("action=edit")) return 100
+  if (url.includes("action=view") || url.includes("action=default") || url.includes("action=embedview")) return 20
+  return 50
 }
 
 /**

@@ -54,10 +54,13 @@ import {
   reopenConversation,
   getConversationInfo,
   waitForWordShell,
+  openCopilotPane,
+  wordPaneOpen,
   resolveCopilotFrame,
   installEnvelopeRewrite,
   wordOpenNewChat,
   wordOpenTempChat,
+  wordSelectModel,
 } from "./driver"
 import { extractFilePathsFromText } from "./extract-paths"
 import { CDPClient, CDPError, findCopilotTabs, findWordTabs, listTargets, createTabViaCDP } from "./client"
@@ -1215,6 +1218,11 @@ export class CDPWebLanguageModel implements LanguageModelV3 {
     // Fast path: if we already have a routed Copilot frame and the composer is
     // still present there, keep using it. This avoids re-opening/re-probing the
     // pane on every recovery check while still detecting stale detached frames.
+    //
+    // NOTE: this proves the frame is alive and authenticated, NOT that the pane
+    // is expanded — the preloaded taskpane satisfies it with the sidebar shut.
+    // Pane expansion is handled separately by ensureWordPaneOpen below, which
+    // measures the pane from the parent editor frame.
     if (
       session.frameSessionId &&
       client.sessions.has(session.frameSessionId)
@@ -1222,6 +1230,17 @@ export class CDPWebLanguageModel implements LanguageModelV3 {
       try {
         client.defaultSessionId = session.frameSessionId
         if (await checkComposer(client)) {
+          // The frame is alive, but on a RESUME the user may have collapsed the
+          // pane since the last turn. Re-expand it here: this fast path returns
+          // without reaching resolveCopilotFrame, so it is the only place that
+          // can catch a collapsed pane on a resumed session.
+          if (session.shellSessionId && client.sessions.has(session.shellSessionId)) {
+            if (!(await wordPaneOpen(client, session.shellSessionId))) {
+              dlog("[cdp-web word] pane collapsed on resume — re-opening")
+              await openCopilotPane(client, session.shellSessionId).catch(() => false)
+              client.defaultSessionId = session.frameSessionId
+            }
+          }
           session.authenticated = true
           return
         }
@@ -1231,6 +1250,7 @@ export class CDPWebLanguageModel implements LanguageModelV3 {
     }
 
     session.frameSessionId = null
+    session.shellSessionId = null
     client.defaultSessionId = undefined
 
     dlog("[cdp-web word] waiting for Word editor frame ('Chat with Copilot' entry point)…")
@@ -1266,6 +1286,7 @@ export class CDPWebLanguageModel implements LanguageModelV3 {
     // driver-dom functions (checkComposer, sendPrompt, awaitResponse, …) then
     // operate on the OOPIF unchanged.
     session.frameSessionId = frameSid
+    session.shellSessionId = shellSid
     client.defaultSessionId = frameSid
     session.authenticated = true
     dlog(`[cdp-web word] Copilot frame ready (session ${frameSid}) — client routed into frame`)
@@ -1802,9 +1823,11 @@ export class CDPWebLanguageModel implements LanguageModelV3 {
       // Initialize conversation if needed
       if (isInitial || !session.initialized) {
         if (this.engine === "word") {
-          // Word: no temporary toggle, no model switcher (Phase 4), and no GUID
-          // reopen. If the composer vanished (frame lost / pane closed), re-resolve
-          // the frame first.
+          // Word: no GUID reopen. Temporary chat and model selection DO exist here,
+          // but via the `#moreButton` flyout rather than the M365 controls
+          // `setEffort` drives — see wordOpenTempChat / wordSelectModel. If the
+          // composer vanished (frame lost / pane closed), re-resolve the frame
+          // first.
           if (!(await checkComposer(client))) {
             await this.ensureWordFrame(session)
             client = session.client
@@ -1836,6 +1859,12 @@ export class CDPWebLanguageModel implements LanguageModelV3 {
             dlog("[cdp-web word] initializing: new chat in Copilot pane")
             await wordOpenNewChat(client)
           }
+          // Select the real model in the pane. The SignalR tone stamp alone does
+          // not reliably enable tool calling, so the UI must agree. Runs AFTER the
+          // new/temp chat click (which re-renders the pane and would reset the
+          // picker) and BEFORE the envelope rewrite. Non-fatal by design.
+          await wordSelectModel(client)
+
           // wordOpenNewChat/wordOpenTempChat above can re-render the pane (a
           // fresh chat is effectively a frame navigation), which resets the
           // OOPIF's JS realm and silently drops the envelope-rewrite patch.
