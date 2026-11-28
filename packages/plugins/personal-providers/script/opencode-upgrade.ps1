@@ -4,4 +4,4 @@ $ErrorActionPreference = "Stop"
 $package = Split-Path -Parent $PSScriptRoot
 $repo = Resolve-Path (Join-Path $package "..\..\..")
 $env:OPENCODE_CONFIG = Join-Path $package "opencode.jsonc"
-bun run --cwd (Join-Path $repo "packages\cli") src/index.ts @args
+bunx bun@1.4.4 run --cwd (Join-Path $repo "packages\cli") src/index.ts @args

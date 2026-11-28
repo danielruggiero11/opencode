@@ -17,6 +17,12 @@ upstream migrates automatically, so the `personal-edits` binary keeps working ag
 same file. Use `--standalone` so the server inherits the overlay. The default background
 service is shared and does not see it.
 
+For the compiled build (what Dispatch's Recompile builds), run from `packages/cli`:
+`$env:OPENCODE_CHANNEL='personal-edits'; bunx bun@1.4.4 run script/build.ts --single --skip-web-ui --skip-install`.
+The channel pins the DB to `opencode-personal-edits.db`. The exe lands in
+`dist/cli-windows-x64/bin` and loads this plugin only when the user env var `OPENCODE_CONFIG`
+points at `opencode.jsonc` here.
+
 The launcher runs Bun **1.4.4** (`packageManager` in the root `package.json`) through
 `bunx`. Under Bun 1.3.x, resolve errors are not `instanceof Error`, so upstream's plugin host
 fails to load any local plugin directory.
