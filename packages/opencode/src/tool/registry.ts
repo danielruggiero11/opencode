@@ -55,8 +55,21 @@ import { ModelV2 } from "@opencode-ai/core/model"
 
 const log = Log.create({ service: "tool.registry" })
 
+// Locally configured providers that should get websearch despite not being the
+// hosted `opencode` provider. The upstream gate only admits `opencode` because
+// that is where the Exa/Parallel MCP calls are billed; these are BYO-key custom
+// providers in this fork, so they go through the same unauthenticated/keyed MCP
+// endpoint as any flag-enabled provider.
+const WEBSEARCH_PROVIDERS: ReadonlySet<string> = new Set([
+  ProviderV2.ID.opencode,
+  "servicenow",
+  "servicenownew",
+  "cdp-web",
+  "powerautomate",
+])
+
 export function webSearchEnabled(providerID: ProviderV2.ID, flags = { exa: false, parallel: false }) {
-  return providerID === ProviderV2.ID.opencode || flags.exa || flags.parallel
+  return WEBSEARCH_PROVIDERS.has(providerID) || flags.exa || flags.parallel
 }
 
 type TaskDef = Tool.InferDef<typeof TaskTool>

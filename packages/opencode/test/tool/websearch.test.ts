@@ -37,11 +37,17 @@ describe("websearch provider", () => {
     expect(selectWebSearchProvider(SESSION_ID, { exa: false, parallel: true })).toBe("parallel")
   })
 
-  test("is only enabled for opencode or explicit websearch provider flags", () => {
+  test("is only enabled for allowlisted providers or explicit websearch provider flags", () => {
     expect(webSearchEnabled(ProviderV2.ID.opencode, { exa: false, parallel: false })).toBe(true)
     expect(webSearchEnabled(ProviderV2.ID.openai, { exa: false, parallel: false })).toBe(false)
     expect(webSearchEnabled(ProviderV2.ID.openai, { exa: true, parallel: false })).toBe(true)
     expect(webSearchEnabled(ProviderV2.ID.openai, { exa: false, parallel: true })).toBe(true)
+  })
+
+  test("is enabled for locally configured custom providers", () => {
+    for (const id of ["servicenow", "servicenownew", "cdp-web", "powerautomate"]) {
+      expect(webSearchEnabled(ProviderV2.ID.make(id), { exa: false, parallel: false })).toBe(true)
+    }
   })
 
   test("uses branded labels", () => {
