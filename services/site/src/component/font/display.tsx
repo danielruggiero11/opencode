@@ -3,7 +3,8 @@ import { arrangements, fontContent, glyphs, isLetter, subAnagrams, words } from 
 import { CoverTitle } from "./cover-title"
 import { downloadFont } from "./download"
 import { layout, Word } from "./glyph"
-import { Plate, prefersReducedMotion, useClock, useVisible } from "./plate"
+import { useVisible } from "~/component/site/visible"
+import { Plate, prefersReducedMotion, useClock } from "./plate"
 
 const pad = (value: number, length: number) => String(value).padStart(length, "0")
 
@@ -605,7 +606,7 @@ export function Colophon() {
     ["Typeface", "OpenCode 1.001"],
     ["Drawn on", "4 × 7 modules of 120 units"],
     ["Source", "The OpenCode wordmark"],
-    ["Specimen set in", "OpenCode, OpenTUI Mono and Inter"],
+    ["Specimen set in", "OpenCode, OpenMono and Inter"],
     ["Built with", "SVG and CSS, no images"],
     ["Published by", "Anomaly"],
   ]

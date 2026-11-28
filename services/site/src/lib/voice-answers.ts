@@ -28,7 +28,7 @@ export const voiceAnswers: VoiceAnswer[] = [
     id: "what-is",
     asks: ["what is opencode", "what does opencode do", "tell me about opencode", "what is this", "explain opencode"],
     keys: ["what", "opencode", "about", "explain", "overview"],
-    text: "OpenCode is an open source coding agent. It runs on your computer, works with any model, and you can use it from the desktop app, your phone, the terminal or your own code with the SDK.",
+    text: "OpenCode is an open source coding agent. It runs on your computer, works with any model, and you can use it from the desktop app, the terminal, your phone or your own code with the SDK.",
     links: [
       { label: "Home", href: "/" },
       { label: "Docs", href: docsUrl("/") },
@@ -155,7 +155,7 @@ export const voiceAnswers: VoiceAnswer[] = [
     keys: ["mobile", "phone", "iphone", "android", "ios", "pocket", "call"],
     // public/voice/mobile.mp3 reads the "available" text, so it is left out while Android is coming soon.
     text: androidSoon
-      ? "Yes. With the mobile app for iPhone, now a public beta on TestFlight, you can start, steer and approve sessions from your phone. You can even call a session and talk to the agent. It connects to OpenCode on your own computer. The Android app is coming soon."
+      ? "Yes. With the mobile app for iPhone, now on the App Store, you can start, steer and approve sessions from your phone. You can even call a session and talk to the agent. It connects to OpenCode on your own computer. The Android app is coming soon."
       : "Yes. With the mobile app for iPhone and Android, you can start, steer and approve sessions from your phone. You can even call a session and talk to the agent. It connects to OpenCode on your own computer.",
     links: [{ label: "Mobile", href: "/mobile" }],
     unrecorded: androidSoon,
@@ -210,9 +210,9 @@ export const voiceAnswers: VoiceAnswer[] = [
   {
     id: "browse",
     asks: ["what is browse", "can it use my browser", "browser automation"],
-    keys: ["browse", "browser", "chrome", "tabs", "playwright", "web"],
+    keys: ["browse", "browser", "chrome", "tabs", "cdp", "web"],
     text: "Browse lets your agents use your real browser, with your tabs, logins and extensions. They drive background tabs, and hand the tab back to you for a login or a payment.",
-    links: [{ label: "Browse", href: "/browse" }],
+    links: [{ label: "Browse", href: "/product/browse" }],
   },
   {
     id: "who",
@@ -262,7 +262,7 @@ export const fallbackAnswer: VoiceAnswer = {
   id: "fallback",
   asks: [],
   keys: [],
-  text: "I'm not sure about that one. I can tell you what OpenCode is, which models it works with, how to install it, what it costs, and about the desktop, mobile and terminal apps.",
+  text: "I'm not sure about that one. I can tell you what OpenCode is, which models it works with, how to install it, what it costs, and about the desktop, terminal and mobile apps.",
   links: [{ label: "Docs", href: docsUrl("/") }],
 }
 

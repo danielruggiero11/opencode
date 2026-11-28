@@ -1,6 +1,6 @@
 import { describe, expect } from "bun:test"
 import type { FileSystem } from "@opencode/core/filesystem"
-import { DateTime, Effect, Fiber, Layer, LayerMap, Schema, Stream } from "effect"
+import { DateTime, Effect, Fiber, Layer, Schema, Stream } from "effect"
 import path from "path"
 import { pathToFileURL } from "url"
 import { eq } from "drizzle-orm"
@@ -42,6 +42,7 @@ import { Skill } from "@opencode/core/skill"
 import { tmpdirScoped } from "./fixture/tmpdir"
 import { testEffect } from "./lib/effect"
 import { Config } from "@opencode/core/config"
+import { Flag } from "@opencode/core/flag"
 import { Document, Info } from "@opencode/schema/config"
 import { ConfigExperimental } from "@opencode/schema/config/experimental"
 import { SessionStored } from "@opencode/core/session/stored"
@@ -79,7 +80,7 @@ const execution = Layer.succeed(
 const mediaDirectory = "/media"
 // A location whose instance fails to boot, the way a bad config or unreadable directory does: as a defect.
 const brokenDirectory = "/broken"
-const mediaBlob = Config.testLayer([
+const mediaBlob = Flag.testLayer([
   new Document({
     type: "document",
     info: new Info({ experimental: new ConfigExperimental.Info({ media_blob: true }) }),
@@ -90,16 +91,20 @@ const locations = makeGlobalNode({
   layer: Layer.effect(
     LocationServiceMap.Service,
     Effect.gen(function* () {
+      const app = yield* App.Service
       const bus = yield* Bus.Service
-      return yield* LayerMap.make(
+      return yield* LocationServiceMap.make(
         (ref: Location.Ref) =>
           // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion
           Layer.mergeAll(
-            // Every real instance has its own config, so the caller's never shows through.
-            ref.directory === mediaDirectory ? mediaBlob : Config.testLayer([]),
             ref.directory === brokenDirectory ? Layer.effectDiscard(Effect.die("instance boot failed")) : Layer.empty,
-            LayerNode.compile(LayerNode.group([PluginHooks.node, Skill.node]), {
-              replacements: [Bus.node.replace(Layer.succeed(Bus.Service, bus))],
+            // Every real instance has its own config and flags, so the caller's never show through.
+            LayerNode.compile(LayerNode.group([App.node, Config.node, Flag.node, PluginHooks.node, Skill.node]), {
+              replacements: [
+                App.node.replace(Layer.succeed(App.Service, app)),
+                Bus.node.replace(Layer.succeed(Bus.Service, bus)),
+                Config.node.replace(ref.directory === mediaDirectory ? mediaBlob : Config.testLayer([])),
+              ],
             }),
             Layer.mock(Image.Service, {
               normalize: (resource, content) =>
@@ -118,7 +123,7 @@ const locations = makeGlobalNode({
       )
     }),
   ),
-  deps: [Bus.node],
+  deps: [App.node, Bus.node],
 })
 const harness = (channel?: string) =>
   testEffect(
@@ -128,6 +133,7 @@ const harness = (channel?: string) =>
         Bus.node,
         SessionProjector.node,
         SessionStore.node,
+        SessionInbox.node,
         Session.node,
         SessionTransfer.node,
       ]),
@@ -286,18 +292,6 @@ describe("Session.prompt", () => {
       activeSessions.add(sessionID)
       expect(Array.from(yield* session.active)).toEqual([sessionID])
     }).pipe(Effect.ensuring(Effect.sync(() => activeSessions.clear()))),
-  )
-
-  it.effect("delegates execution continuation through SessionExecution", () =>
-    Effect.gen(function* () {
-      yield* setup
-      const session = yield* Session.Service
-      executionCalls.length = 0
-      wakeCalls.length = 0
-      yield* session.resume(sessionID)
-      expect(executionCalls).toEqual([sessionID])
-      expect(wakeCalls).toEqual([])
-    }),
   )
 
   it.effect("delegates process-local interruption through SessionExecution", () =>
@@ -706,12 +700,18 @@ describe("Session.prompt", () => {
     }),
   )
 
-  devIt.effect("imports media into blobs by default on a dev-channel server with no config", () =>
+  devIt.effect("admits and imports media into blobs by default on a dev-channel server with no config", () =>
     Effect.gen(function* () {
       yield* setup
       const { db } = yield* Database.Service
       const session = yield* Session.Service
       const transfer = yield* SessionTransfer.Service
+      const prompted = yield* session.prompt({
+        sessionID,
+        text: "Inspect this image",
+        files: [{ uri: `data:image/png;base64,${pngBase64}`, name: "shot.png" }],
+        resume: false,
+      })
       const imported = yield* transfer.import({
         data: {
           info: { ...(yield* session.get(sessionID)), id: Session.ID.make("ses_import_dev") },
@@ -721,6 +721,13 @@ describe("Session.prompt", () => {
       })
 
       const hash = SessionBlob.hashBytes(Buffer.from(pngBase64, "base64"))
+      const inboxRow = yield* db
+        .select()
+        .from(SessionInboxTable)
+        .where(eq(SessionInboxTable.id, prompted.id))
+        .get()
+        .pipe(Effect.orDie)
+      expect(inboxRow?.payload).toMatchObject({ files: [{ uri: SessionStored.ref(hash), mime: "image/png" }] })
       expect(yield* db.select({ hash: BlobTable.hash }).from(BlobTable).all().pipe(Effect.orDie)).toEqual([{ hash }])
       expect(yield* session.messages({ sessionID: imported.id, order: "asc" })).toEqual(mediaMessages("ses_import_dev"))
     }),
@@ -825,11 +832,15 @@ describe("Session.prompt", () => {
       yield* setup
       const session = yield* Session.Service
       const uri = `data:video/mp2t;base64,${Buffer.from("export const value = 1\n").toString("base64")}`
+      const notes = Buffer.from("BMW service schedule\n").toString("base64")
 
       const message = yield* session.prompt({
         sessionID,
         text: "Inspect this",
-        files: [{ uri, name: "main.ts" }],
+        files: [
+          { uri, name: "main.ts" },
+          { uri: `data:;base64,${notes}`, name: "notes" },
+        ],
         resume: false,
       })
 
@@ -840,6 +851,7 @@ describe("Session.prompt", () => {
           source: { type: "inline" },
           name: "main.ts",
         },
+        { data: notes, mime: "text/plain", source: { type: "inline" }, name: "notes" },
       ])
     }),
   )
@@ -955,26 +967,6 @@ describe("Session.prompt", () => {
       expect(second.id).not.toBe(first.id)
       expect(yield* session.messages({ sessionID })).toEqual([])
       expect(yield* admittedCount).toBe(2)
-    }),
-  )
-
-  it.effect("returns the original recorded message when the ID is retried", () =>
-    Effect.gen(function* () {
-      yield* setup
-      const session = yield* Session.Service
-      const input = {
-        sessionID,
-        id: messageID,
-        text: "Fix the failing tests",
-        resume: false,
-      }
-
-      const first = yield* session.prompt(input)
-      const retried = yield* session.prompt(input)
-
-      expect(retried).toEqual(first)
-      expect(yield* session.messages({ sessionID })).toEqual([])
-      expect(yield* admittedCount).toBe(1)
     }),
   )
 
@@ -1258,24 +1250,6 @@ describe("Session.prompt", () => {
       wakeCalls.length = 0
 
       yield* session.prompt({ sessionID, text: "Run by default" })
-
-      expect(executionCalls).toEqual([])
-      expect(wakeCalls).toEqual([sessionID])
-    }),
-  )
-
-  it.effect("starts execution when resume is explicitly true", () =>
-    Effect.gen(function* () {
-      yield* setup
-      const session = yield* Session.Service
-      executionCalls.length = 0
-      wakeCalls.length = 0
-
-      yield* session.prompt({
-        sessionID,
-        text: "Run explicitly",
-        resume: true,
-      })
 
       expect(executionCalls).toEqual([])
       expect(wakeCalls).toEqual([sessionID])

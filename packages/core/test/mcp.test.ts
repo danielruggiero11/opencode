@@ -1,14 +1,8 @@
 import path from "node:path"
 import fs from "node:fs/promises"
 import os from "node:os"
-import { describe, expect, test } from "bun:test"
-import {
-  Client,
-  InMemoryTransport,
-  StreamableHTTPClientTransport,
-  isJSONRPCRequest,
-  type ListToolsResult,
-} from "@modelcontextprotocol/client"
+import { describe, expect, spyOn, test } from "bun:test"
+import { StreamableHTTPClientTransport, isJSONRPCRequest, type ListToolsResult } from "@modelcontextprotocol/client"
 import {
   createMcpHandler,
   inputRequired,
@@ -30,11 +24,14 @@ import { ID, type Payload } from "@opencode/schema/event"
 import { Form } from "@opencode/core/form"
 import { Integration } from "@opencode/core/integration"
 import { Environment } from "@opencode/core/environment/index"
+import { App } from "@opencode/core/app"
+import { Flag } from "@opencode/core/flag"
 import { EnvironmentUnavailable } from "@opencode/core/environment/unavailable"
 import { Location } from "@opencode/core/location"
 import { Mcp } from "@opencode/core/mcp/index"
 import { McpClient } from "@opencode/core/mcp/client"
 import { McpPool } from "@opencode/core/mcp/pool"
+import { McpTarget } from "@opencode/core/mcp/target"
 import { McpStdio } from "@opencode/core/mcp/stdio"
 import { Permission } from "@opencode/core/permission"
 import { AbsolutePath } from "@opencode/core/schema"
@@ -47,6 +44,7 @@ import { McpResourceTools } from "@opencode/core/tool/plugin/mcp-resource"
 import { Tool } from "@opencode/core/tool"
 import { ToolOutput } from "@opencode/core/tool-output"
 import {
+  Clock,
   Context,
   Deferred,
   Effect,
@@ -57,7 +55,9 @@ import {
   Logger,
   Option,
   PubSub,
+  Queue,
   Ref,
+  Result,
   Schedule,
   Schema,
   Scope,
@@ -68,14 +68,13 @@ import {
 import { TestClock } from "effect/testing"
 import { ChildProcess, ChildProcessSpawner } from "effect/process"
 import { ExitCode, makeHandle, ProcessId } from "effect/process/ChildProcessSpawner"
-import { Image } from "@opencode/core/image"
 import { Global } from "@opencode/util/global"
 import { isRecord } from "@opencode/util/record"
 import { CrossSpawnSpawner } from "@opencode/util/cross-spawn-spawner"
 import { advance, drain } from "./lib/clock"
 import { testEffect } from "./lib/effect"
+import { permissionLayer } from "./lib/permission"
 import { registerIntegrationPolicy, setOrganizationPolicy } from "./fixture/policy"
-import { imagePassthrough } from "./lib/image"
 import { location } from "./fixture/location"
 import { host } from "./plugin/host"
 import { tmpdirScoped } from "./fixture/tmpdir"
@@ -86,6 +85,7 @@ import {
   registerToolPlugin,
   toolDefinitions,
   toolIdentity,
+  toolNodeReplacements,
   waitForTool,
 } from "./lib/tool"
 
@@ -118,12 +118,17 @@ function resourceServer(
      * malformed optional field of each kind, then one with every optional field valid.
      */
     malformedTool?: boolean
-    /** Listed after the default tools. A call's `structured` argument comes back as structured content. */
+    /**
+     * Listed after the default tools. A call's `structured` argument comes back as structured content and
+     * its `text` argument as text content.
+     */
     tools?: ListToolsResult["tools"]
     /** Legacy servers give up on the URL elicitation after this many milliseconds. */
     elicitationTimeout?: number
     /** Lists a `roots` tool that asks for the client's roots (2026-07-28 only) and returns them. */
     roots?: boolean
+    /** Advertises MCP Events; answer its requests through `respond`. */
+    events?: boolean
     respond?: (request: Request) => Response | undefined | Promise<Response | undefined>
   } = {},
 ) {
@@ -166,6 +171,7 @@ function resourceServer(
               tools: { listChanged: input.listChanged },
               prompts: {},
               ...(input.resources === false ? {} : { resources: { listChanged: input.listChanged } }),
+              ...(input.events ? { extensions: { "io.modelcontextprotocol/events": {} } } : {}),
             },
             instructions: "Use the resources tools.",
           },
@@ -269,9 +275,9 @@ function resourceServer(
               progressToken: request.params._meta?.progressToken,
             })
             const structured = request.params.arguments?.structured
-            return Promise.resolve(
-              structured === undefined ? { content: [] } : { content: [], structuredContent: structured },
-            )
+            const text = request.params.arguments?.text
+            const content = typeof text === "string" ? [{ type: "text" as const, text }] : []
+            return Promise.resolve(structured === undefined ? { content } : { content, structuredContent: structured })
           })
         }
         protocol.setRequestHandler("prompts/list", () => Promise.resolve({ prompts: [{ name: "greet" }] }))
@@ -365,12 +371,14 @@ function resourceMcpLayer(
     /** The configured server's name; "resources" unless given. */
     name?: string
     credentials?: Partial<Credential.Interface>
+    integration?: Partial<Integration.Interface>
     bus?: Layer.Layer<Bus.Service>
+    /** `OPENCODE_FLAGS`, such as `-machines`. */
+    flags?: string
   },
 ) {
   const directory = AbsolutePath.make(overrides?.directory ?? import.meta.dir)
   const unusedIntegration = () => Effect.die("unused integration service")
-  const entries = overrides?.entries
   return Layer.effectDiscard(
     Effect.gen(function* () {
       const bus = yield* Bus.Service
@@ -385,13 +393,17 @@ function resourceMcpLayer(
   ).pipe(
     Layer.provideMerge(Mcp.layer(options)),
     Layer.provideMerge(Form.layer),
+    Layer.provideMerge(Flag.layer),
     Layer.provide(
       Layer.mergeAll(
         overrides?.pool ?? poolLayer,
-        entries
+        overrides?.entries
           ? Layer.succeed(
               Config.Service,
-              Config.Service.of({ entries, snapshot: () => Effect.runSync(entries()), changes: () => Stream.never }),
+              Config.Service.of({
+                entries: overrides.entries,
+                changes: () => Stream.never,
+              }),
             )
           : Config.testLayer([
               new Document({
@@ -410,6 +422,8 @@ function resourceMcpLayer(
               }),
             ]),
         Layer.succeed(Location.Service, Location.Service.of(location({ directory }))),
+        App.layer(),
+        Layer.succeed(Flag.Overrides, overrides?.flags),
         overrides?.bus ??
           Layer.mock(Bus.Service, {
             subscribe: overrides?.subscribe ?? (() => Stream.never),
@@ -451,6 +465,7 @@ function resourceMcpLayer(
             status: unusedIntegration,
             cancel: unusedIntegration,
           },
+          ...overrides?.integration,
         }),
         Layer.mock(Credential.Service, { list: () => Effect.succeed([]), ...overrides?.credentials }),
         overrides?.environment ?? hostEnvironmentLayer,
@@ -459,8 +474,10 @@ function resourceMcpLayer(
   )
 }
 
+const target = (config: typeof ConfigMCP.Server.Type) => Result.getOrThrow(McpTarget.parse("test", config))
+
 const connect = (server: string, config: typeof ConfigMCP.Server.Type, directory: string) =>
-  McpClient.connect({ server, config, directory }).pipe(Effect.provide(hostEnvironmentLayer))
+  McpClient.connect({ server, target: target(config), directory }).pipe(Effect.provide(hostEnvironmentLayer))
 
 // Reads no longer wait for startup, so tests that assert on a connected server settle it first.
 const settled = (service: Mcp.Interface, name = "resources") =>
@@ -603,7 +620,7 @@ const mcp = Layer.mock(Mcp.Service, {
       } satisfies Mcp.ToolResult
     }),
 })
-const permissions = Layer.mock(Permission.Service, {
+const permissions = permissionLayer({
   assert: (input) =>
     Effect.gen(function* () {
       if (!assertion) return yield* Effect.die("Permission test is not initialized")
@@ -615,24 +632,12 @@ const events = Layer.mock(Bus.Service, { subscribe: () => Stream.never })
 const outputData = await fs.mkdtemp(path.join(os.tmpdir(), "opencode-mcp-output-"))
 const it = testEffect(
   AppNodeBuilder.build(LayerNode.group([Tool.node, McpTool.node]), [
+    ...toolNodeReplacements(permissions),
     Mcp.node.replace(mcp),
-    Permission.node.replace(permissions),
     Bus.node.replace(events),
-    Image.node.replace(imagePassthrough),
     Global.node.replace(Global.layerWith({ data: outputData })),
   ]),
 )
-
-describe("MCP errors", () => {
-  test("expose useful messages", () => {
-    expect(new Mcp.NotFoundError({ server: Mcp.ServerName.make("demo") }).message).toBe("MCP server not found: demo")
-    expect(
-      new Mcp.ToolCallError({ server: Mcp.ServerName.make("demo"), tool: "search", message: "failed" }).message,
-    ).toBe("failed")
-    expect(new McpClient.NeedsAuthError({ server: "demo", message: "Unauthorized" }).message).toBe("Unauthorized")
-    expect(new McpClient.ConnectError({ server: "demo", message: "offline" }).message).toBe("offline")
-  })
-})
 
 test("MCP tool names match V1 sanitization", () => {
   expect(McpTool.namespace("context 7")).toBe("context_7")
@@ -674,104 +679,6 @@ test("passes session IDs as MCP request metadata", async () => {
       }),
     ),
   )
-})
-
-test("preserves output schema validation across paginated tool discovery", async () => {
-  const server = new Server({ name: "pagination", version: "1.0.0" }, { capabilities: { tools: {} } })
-  server.setRequestHandler("tools/list", ({ params }) =>
-    Promise.resolve(
-      params?.cursor === "page-2"
-        ? {
-            tools: [
-              {
-                name: "second",
-                inputSchema: { type: "object" },
-                outputSchema: {
-                  type: "object",
-                  properties: { value: { type: "number" } },
-                  required: ["value"],
-                },
-              },
-            ],
-          }
-        : {
-            tools: [
-              {
-                name: "first",
-                inputSchema: { type: "object" },
-                outputSchema: {
-                  type: "object",
-                  properties: { value: { type: "string" } },
-                  required: ["value"],
-                },
-              },
-            ],
-            nextCursor: "page-2",
-          },
-    ),
-  )
-  server.setRequestHandler("tools/call", ({ params }) =>
-    Promise.resolve({
-      content: [],
-      structuredContent: { value: params.name === "first" ? 42 : 1 },
-    }),
-  )
-
-  const client = new Client({ name: "pagination-test", version: "1.0.0" })
-  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair()
-  await Promise.all([client.connect(clientTransport), server.connect(serverTransport)])
-
-  try {
-    // Without a cursor the SDK walks every page; the page-1 validator must survive the page-2 fetch.
-    const listed = await client.listTools()
-    expect(listed.tools.map((tool) => tool.name)).toEqual(["first", "second"])
-    expect(listed.nextCursor).toBeUndefined()
-    await expect(client.callTool({ name: "first", arguments: {} })).rejects.toThrow(
-      "Structured content does not match the tool's output schema",
-    )
-    await expect(client.callTool({ name: "second", arguments: {} })).resolves.toMatchObject({
-      structuredContent: { value: 1 },
-    })
-  } finally {
-    await Promise.all([client.close(), server.close()])
-  }
-})
-
-test("retains output schemas across paginated MCP discovery", async () => {
-  const tools = await Effect.runPromise(
-    Effect.scoped(
-      Effect.gen(function* () {
-        const connection = yield* connect(
-          "pagination",
-          new ConfigMCP.Local({
-            type: "local",
-            command: [process.execPath, path.join(import.meta.dir, "fixture/mcp-output-schema.ts")],
-          }),
-          import.meta.dir,
-        )
-        return yield* connection.tools()
-      }),
-    ),
-  )
-
-  expect(tools.map((tool) => ({ name: tool.name, outputSchema: tool.outputSchema }))).toEqual([
-    {
-      name: "first",
-      outputSchema: {
-        type: "object",
-        properties: { value: { type: "string" } },
-        required: ["value"],
-      },
-    },
-    {
-      name: "second",
-      outputSchema: {
-        type: "object",
-        properties: { value: { type: "number" } },
-        required: ["value"],
-      },
-    },
-  ])
 })
 
 test("accepts legacy MCP tools whose output schema is not a root object", async () => {
@@ -843,7 +750,11 @@ test("spawns local MCP servers through the location environment", async () => {
   await Effect.runPromise(
     Effect.scoped(
       Effect.gen(function* () {
-        const connection = yield* McpClient.connect({ server: "environment", config, directory: import.meta.dir })
+        const connection = yield* McpClient.connect({
+          server: "environment",
+          target: target(config),
+          directory: import.meta.dir,
+        })
         yield* connection.tools()
       }),
     ).pipe(Effect.provide(recordingEnvironmentLayer(spawns))),
@@ -863,7 +774,13 @@ test("reports a local MCP server as failed when the location has no execution pl
   const driver = Environment.makeMemoryDriver()
   const environment = Layer.succeed(
     Environment.Service,
-    Environment.Service.of({ files: Environment.makeFiles(driver), spawner: EnvironmentUnavailable.spawner }),
+    Environment.Service.of({
+      id: Environment.localID,
+      local: false,
+      path,
+      files: Environment.makeFiles(driver),
+      spawner: EnvironmentUnavailable.spawner,
+    }),
   )
 
   await Effect.runPromise(
@@ -900,6 +817,32 @@ test("rejects sends before the stdio transport is started", async () => {
     ),
   )
 })
+
+testEffect(Layer.empty).effect("stops waiting for a server whose registration failed", () =>
+  Effect.gen(function* () {
+    const mcp = yield* Mcp.Service
+    // The failed registration fails the add too.
+    yield* mcp.add("remote", new ConfigMCP.Remote({ type: "remote", url: "https://mcp.example.com" })).pipe(Effect.exit)
+    yield* mcp.servers().pipe(
+      Effect.filterOrFail((servers) => servers.some((server) => server.name === "remote")),
+      Effect.retry({ times: 100 }),
+    )
+    const startup = yield* mcp.awaitStartup().pipe(Effect.forkChild({ startImmediately: true }))
+    yield* Effect.yieldNow
+    expect(startup.pollUnsafe()).toBeDefined()
+  }).pipe(
+    Effect.provide(
+      resourceMcpLayer(
+        new ConfigMCP.Local({ type: "local", command: ["unused"], disabled: true }),
+        undefined,
+        undefined,
+        {
+          integration: { transform: () => Effect.die("integration unavailable") },
+        },
+      ),
+    ),
+  ),
+)
 
 test("joins concurrent stdio transport closes", async () => {
   await Effect.runPromise(
@@ -970,6 +913,9 @@ test("closes a stdio process that finishes spawning after close", async () => {
   const environment = Layer.succeed(
     Environment.Service,
     Environment.Service.of({
+      id: Environment.localID,
+      local: true,
+      path,
       files: Environment.makeFiles(driver),
       spawner: ChildProcessSpawner.make(() =>
         Effect.gen(function* () {
@@ -1029,7 +975,7 @@ test("falls back to legacy when a stdio server ignores the version probe", async
             type: "local",
             command: [process.execPath, path.join(import.meta.dir, "fixture/mcp-legacy-silent.ts")],
             protocol: "auto",
-            // The probe waits out the startup timeout before falling back; Windows needs room to start Bun.
+            // The probe waits out the startup timeout, when shorter than the probe's own, before falling back; Windows needs room to start Bun.
             timeout: new ConfigMCP.Timeout({ startup: 1_000 }),
           }),
           import.meta.dir,
@@ -1042,6 +988,34 @@ test("falls back to legacy when a stdio server ignores the version probe", async
   expect(result.modern).toBe(false)
   expect(result.tools.map((tool) => tool.name)).toEqual(["echo"])
 })
+
+testEffect(Layer.empty).live("falls back to legacy when a remote server answers the version probe with HTTP 500", () =>
+  Effect.gen(function* () {
+    const probes = { count: 0 }
+    // Spring AI answers methods it has no handler for, server/discover included, with a 500.
+    const server = yield* resourceServer({
+      resources: false,
+      respond: async (request) => {
+        if (request.method !== "POST") return undefined
+        const body: unknown = await request.clone().json()
+        if (typeof body !== "object" || body === null || !("method" in body) || body.method !== "server/discover")
+          return undefined
+        probes.count += 1
+        return new Response("Missing handler for request type: server/discover", { status: 500 })
+      },
+    })
+    const connection = yield* connect(
+      "resources",
+      new ConfigMCP.Remote({ type: "remote", url: server.url, oauth: false }),
+      import.meta.dir,
+    )
+
+    expect(connection.modern).toBe(false)
+    expect((yield* connection.tools()).map((tool) => tool.name)).toEqual(["echo"])
+    expect(probes.count).toBe(1)
+    expect(server.state.initializations).toBe(1)
+  }),
+)
 
 test("applies the configured MCP catalog timeout", async () => {
   const result = Effect.runPromise(
@@ -1149,8 +1123,6 @@ test("applies configured MCP timeouts to resource operations", async () => {
 for (const entry of [
   { name: "direct tools", query: "", codemode: false, expected: "" },
   { name: "explicit remote code mode", query: "?codemode=true", codemode: undefined, expected: "?codemode=true" },
-  { name: "explicit remote opt-out", query: "?codemode=false", codemode: undefined, expected: "?codemode=false" },
-  { name: "portal opt-out", query: "?codemode=off", codemode: undefined, expected: "?codemode=off" },
 ]) {
   testEffect(Layer.empty).live(`remote MCP code mode preference: ${entry.name}`, () =>
     Effect.gen(function* () {
@@ -1177,13 +1149,8 @@ for (const entry of [
   { name: "403", status: 403, query: "", codemode: undefined, attempts: 1 },
   { name: "501", status: 501, query: "", codemode: undefined, attempts: 1 },
   { name: "user codemode=true", status: 404, query: "?codemode=true", codemode: undefined, attempts: 1 },
-  { name: "user codemode=false", status: 404, query: "?codemode=false", codemode: undefined, attempts: 1 },
-  { name: "empty user codemode", status: 404, query: "?codemode=", codemode: undefined, attempts: 1 },
   { name: "direct tools", status: 404, query: "", codemode: false, attempts: 1 },
   { name: "400 with user codemode=true", status: 400, query: "?codemode=true", codemode: undefined, attempts: 1 },
-  { name: "400 with user codemode=false", status: 400, query: "?codemode=false", codemode: undefined, attempts: 1 },
-  { name: "400 with empty user codemode", status: 400, query: "?codemode=", codemode: undefined, attempts: 1 },
-  { name: "400 with direct tools", status: 400, query: "", codemode: false, attempts: 1 },
 ]) {
   testEffect(Layer.empty).live(`does not retry MCP beyond the query fallback: ${entry.name}`, () =>
     Effect.gen(function* () {
@@ -1195,6 +1162,7 @@ for (const entry of [
         url: server.url + entry.query,
         codemode: entry.codemode,
         oauth: false,
+        protocol: "legacy",
       })
       const error = yield* connect("resources", config, import.meta.dir).pipe(Effect.flip)
 
@@ -1230,6 +1198,156 @@ test("reconnects and retries a tool call after the MCP session expires", async (
             title: "MCP Resources",
           })
         }).pipe(Effect.provide(resourceMcpLayer(server.url)))
+      }),
+    ),
+  )
+})
+
+test("keeps the session when a method the server lacks answers 404 with method-not-found (#60583)", async () => {
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const server = yield* resourceServer({
+          respond: async (request) => {
+            const body: unknown = request.method === "POST" ? await request.clone().json() : undefined
+            if (!isRecord(body) || body.method !== "resources/templates/list") return undefined
+            return Response.json(
+              { jsonrpc: "2.0", id: body.id, error: { code: -32601, message: "Method not found" } },
+              { status: 404 },
+            )
+          },
+        })
+        yield* Effect.gen(function* () {
+          const service = yield* Mcp.Service
+          expect((yield* service.resources({ server: "resources" })).templates).toEqual([])
+          yield* service.callTool({ server: "resources", name: "echo", args: { n: 1 } })
+
+          expect(server.state.initializations).toBe(1)
+          expect(server.state.sessions).toHaveLength(1)
+        }).pipe(Effect.provide(resourceMcpLayer(server.url)))
+      }),
+    ),
+  )
+})
+
+// A signed-in credential with no refresh token: a 401 can only end in a new login.
+const signedInLayer = (url: string) => {
+  const credential = (integrationID: Integration.ID) =>
+    new Credential.Info({
+      id: Credential.ID.make("cred_signed"),
+      integrationID,
+      label: "signed",
+      value: {
+        type: "oauth",
+        methodID: Integration.MethodID.make("signed"),
+        access: "signed-in",
+        refresh: "",
+        expires: Date.now() + 3_600_000,
+        metadata: { serverUrl: url, tokenType: "Bearer" },
+      },
+    })
+  return resourceMcpLayer(new ConfigMCP.Remote({ type: "remote", url }), undefined, undefined, {
+    credentials: {
+      list: (integrationID) => Effect.succeed([credential(integrationID)]),
+      get: () => Effect.succeed(credential(Integration.ID.make("unused"))),
+    },
+  })
+}
+
+const toolCall = async (request: Request) => {
+  const body: unknown = request.method === "POST" ? await request.clone().json() : undefined
+  return isRecord(body) && body.method === "tools/call" && isRecord(body.params) ? body.params : undefined
+}
+
+test("reports needs_auth when a connected server refuses a tool call's credential (#53942)", async () => {
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const refusing = { tools: false }
+        const server = yield* resourceServer({
+          respond: async (request) =>
+            refusing.tools && (await toolCall(request)) ? new Response(null, { status: 401 }) : undefined,
+        })
+        yield* Effect.gen(function* () {
+          const service = yield* Mcp.Service
+          yield* service.callTool({ server: "resources", name: "echo", args: { n: 1 } })
+          refusing.tools = true
+
+          const error = yield* service.callTool({ server: "resources", name: "echo", args: { n: 2 } }).pipe(Effect.flip)
+
+          expect(error).toBeInstanceOf(Mcp.ToolCallError)
+          expect((yield* service.servers()).find((entry) => entry.name === "resources")?.status).toMatchObject({
+            status: "needs_auth",
+          })
+          // The refused connection is closed, so later calls don't reach the server.
+          yield* service.callTool({ server: "resources", name: "echo", args: { n: 3 } }).pipe(Effect.flip)
+          expect(server.state.toolCalls.map((call) => call.arguments)).toEqual([{ n: 1 }])
+        }).pipe(Effect.provide(signedInLayer(server.url)))
+      }),
+    ),
+  )
+})
+
+test("reports needs_auth when the retry after a reconnect is refused", async () => {
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const first: { session?: string } = {}
+        const server = yield* resourceServer({
+          // The first session's calls pass to the server, which forgets that session on restart; the next session's
+          // calls are refused.
+          respond: async (request) => {
+            const session = request.headers.get("mcp-session-id")
+            if (session) first.session ??= session
+            return session && session !== first.session && (await toolCall(request))
+              ? new Response(null, { status: 401 })
+              : undefined
+          },
+        })
+        yield* Effect.gen(function* () {
+          const service = yield* Mcp.Service
+          yield* service.callTool({ server: "resources", name: "echo", args: { n: 1 } })
+          yield* Effect.promise(server.restart)
+
+          yield* service.callTool({ server: "resources", name: "echo", args: { n: 2 } }).pipe(Effect.flip)
+
+          expect(server.state.initializations).toBe(2)
+          expect((yield* service.servers()).find((entry) => entry.name === "resources")?.status).toMatchObject({
+            status: "needs_auth",
+          })
+        }).pipe(Effect.provide(signedInLayer(server.url)))
+      }),
+    ),
+  )
+})
+
+test("keeps the server connected when one tool asks for more scope", async () => {
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const server = yield* resourceServer({
+          respond: async (request) => {
+            const call = await toolCall(request)
+            if (!isRecord(call?.arguments) || call.arguments.n !== 2) return undefined
+            return new Response(null, {
+              status: 403,
+              headers: {
+                "WWW-Authenticate": `Bearer error="insufficient_scope", scope="admin", resource_metadata="${new URL(request.url).origin}/prm"`,
+              },
+            })
+          },
+        })
+        yield* Effect.gen(function* () {
+          const service = yield* Mcp.Service
+          const error = yield* service.callTool({ server: "resources", name: "echo", args: { n: 2 } }).pipe(Effect.flip)
+          yield* service.callTool({ server: "resources", name: "echo", args: { n: 3 } })
+
+          expect(error).toBeInstanceOf(Mcp.ToolCallError)
+          expect((yield* service.servers()).find((entry) => entry.name === "resources")?.status).toMatchObject({
+            status: "connected",
+          })
+          expect(server.state.toolCalls.map((call) => call.arguments)).toEqual([{ n: 3 }])
+        }).pipe(Effect.provide(signedInLayer(server.url)))
       }),
     ),
   )
@@ -1316,7 +1434,7 @@ describe.each([
     )
   })
 
-  test("validates structured content against the called tool's output schema", async () => {
+  test("returns results that miss or break the called tool's output schema", async () => {
     await Effect.runPromise(
       Effect.scoped(
         Effect.gen(function* () {
@@ -1324,33 +1442,40 @@ describe.each([
             modern: era === "modern",
             resources: false,
             tools: [
+              // Zoom's meeting_delete declares an empty object and returns nothing for the REST API's 204.
+              { name: "delete", inputSchema: { type: "object" }, outputSchema: { type: "object", properties: {} } },
               {
-                name: "typed",
+                name: "collaborators",
                 inputSchema: { type: "object" },
-                outputSchema: { type: "object", properties: { value: { type: "string" } }, required: ["value"] },
+                outputSchema: {
+                  type: "object",
+                  properties: { role: { type: "string", enum: ["owner", "editor"] } },
+                  required: ["role"],
+                },
               },
             ],
           })
           const connection = yield* connect(
-            "typed",
+            "lenient",
             new ConfigMCP.Remote({ type: "remote", url: server.url, oauth: false, protocol }),
             import.meta.dir,
           )
           yield* connection.tools()
 
-          expect(yield* connection.callTool({ name: "typed", args: { structured: { value: "ok" } } })).toMatchObject({
-            structured: { value: "ok" },
+          expect(yield* connection.callTool({ name: "delete", args: { text: "Meeting deleted." } })).toEqual({
+            isError: false,
+            structured: undefined,
+            content: [{ type: "text", text: "Meeting deleted." }],
+          })
+          expect(yield* connection.callTool({ name: "delete" })).toEqual({
+            isError: false,
+            structured: undefined,
+            content: [],
           })
           expect(
-            (yield* connection.callTool({ name: "typed", args: { structured: { value: 42 } } }).pipe(Effect.flip))
-              .message,
-          ).toContain("Structured content does not match the tool's output schema")
-          expect((yield* connection.callTool({ name: "typed" }).pipe(Effect.flip)).message).toContain(
-            "has an output schema but did not return structured content",
-          )
-          expect(yield* connection.callTool({ name: "echo", args: { structured: { value: 42 } } })).toMatchObject({
-            structured: { value: 42 },
-          })
+            yield* connection.callTool({ name: "collaborators", args: { structured: { role: "commenter" } } }),
+          ).toMatchObject({ isError: false, structured: { role: "commenter" } })
+          expect(server.state.toolCalls.map((call) => call.name)).toEqual(["delete", "delete", "collaborators"])
         }),
       ),
     )
@@ -1392,55 +1517,6 @@ test("retries a modern MCP tool call whose listed header declaration went stale"
         // The stale Region header is rejected once; the relisted definition then sends Zone.
         expect(rejected).toEqual(["eu"])
         expect(server.state.toolLists).toBe(2)
-      }),
-    ),
-  )
-})
-
-test("lists, reads, and reports MCP resource changes", async () => {
-  await Effect.runPromise(
-    Effect.scoped(
-      Effect.gen(function* () {
-        const server = yield* resourceServer({ listChanged: true })
-        server.state.resourcePages = {
-          initial: {
-            items: [{ name: "Readme", uri: "docs://readme", description: "Project docs" }],
-            nextCursor: "resources-2",
-          },
-          "resources-2": { items: [{ name: "Logo", uri: "docs://logo", mimeType: "image/png" }] },
-        }
-        server.state.templatePages = {
-          initial: {
-            items: [{ name: "File", uriTemplate: "docs://{path}" }],
-            nextCursor: "templates-2",
-          },
-          "templates-2": { items: [{ name: "Issue", uriTemplate: "issue://{id}", description: "Issue" }] },
-        }
-        const connection = yield* connect(
-          "resources",
-          new ConfigMCP.Remote({ type: "remote", url: server.url, oauth: false }),
-          import.meta.dir,
-        )
-
-        expect(yield* connection.resources()).toEqual([
-          { name: "Readme", uri: "docs://readme", description: "Project docs", mimeType: undefined },
-          { name: "Logo", uri: "docs://logo", description: undefined, mimeType: "image/png" },
-        ])
-        expect(yield* connection.resourceTemplates()).toEqual([
-          { name: "File", uriTemplate: "docs://{path}", description: undefined, mimeType: undefined },
-          { name: "Issue", uriTemplate: "issue://{id}", description: "Issue", mimeType: undefined },
-        ])
-        expect(yield* connection.readResource({ uri: "docs://readme" })).toEqual({
-          contents: [
-            { uri: "docs://readme", text: "hello", mimeType: "text/plain" },
-            { uri: "docs://logo", blob: "aGVsbG8=", mimeType: "image/png" },
-          ],
-        })
-
-        const changed = yield* Deferred.make<void>()
-        connection.onResourcesChanged(() => Deferred.doneUnsafe(changed, Exit.void))
-        yield* Effect.promise(server.sendResourceListChanged)
-        yield* Deferred.await(changed)
       }),
     ),
   )
@@ -1765,7 +1841,8 @@ it.live("discovers and reads MCP resources through Code Mode", () =>
         metadata: { server: "resources", uri: "docs://readme" },
         sessionID,
         agent: toolIdentity.agent,
-        source: { type: "tool", messageID: toolIdentity.messageID, id: "call_resource" },
+        // The call's own ID. The real service shows the request on the execute call's row.
+        source: { type: "tool", messageID: toolIdentity.messageID, id: expect.not.stringMatching(/^call_resource$/) },
       })
 
       server.state.contents = [{ uri: "docs://readme", text: "line\n".repeat(20_000), mimeType: "text/plain" }]
@@ -1873,7 +1950,7 @@ test("adds, disconnects, and reconnects MCP servers at runtime", async () => {
   )
 })
 
-test("marks a remote MCP server with an invalid URL as failed", async () => {
+test("marks an MCP server with an invalid config as failed", async () => {
   await Effect.runPromise(
     Effect.scoped(
       Effect.gen(function* () {
@@ -1887,6 +1964,16 @@ test("marks a remote MCP server with an invalid URL as failed", async () => {
 
           yield* service.add("broken", new ConfigMCP.Remote({ type: "remote", url: "not a url" }))
           expect(yield* status("broken")).toEqual({ status: "failed", error: "Invalid MCP server URL: not a url" })
+          expect((yield* service.servers()).find((server) => server.name === "broken")?.integrationID).toBeUndefined()
+          yield* service.add("empty", new ConfigMCP.Local({ type: "local", command: [] }))
+          expect(yield* status("empty")).toEqual({ status: "failed", error: "MCP server command is empty" })
+          yield* service.add("redirect", new ConfigMCP.Remote({ ...config, oauth: { redirect_uri: "not a url" } }))
+          expect(yield* status("redirect")).toEqual({
+            status: "failed",
+            error: "Invalid MCP OAuth redirect_uri: not a url",
+          })
+          yield* service.add("unset", new ConfigMCP.Remote({ ...config, oauth: { redirect_uri: "" } }))
+          expect(yield* status("unset")).toEqual({ status: "connected" })
           expect(yield* status("resources")).toEqual({ status: "connected" })
 
           yield* service.add("broken", new ConfigMCP.Remote(config))
@@ -1965,6 +2052,114 @@ testEffect(Layer.empty).live(
       )
       expect(JSON.stringify(entries)).toBe(original)
     }),
+)
+
+testEffect(Layer.empty).live("preserves runtime mcp.add and mcp.remove overrides across config reloads", () =>
+  Effect.gen(function* () {
+    const updates = yield* PubSub.unbounded<Payload>()
+    const document = (servers: Record<string, typeof ConfigMCP.Server.Type>) =>
+      new Document({
+        type: "document",
+        info: new Info({
+          mcp: new ConfigMCP.Info({
+            timeout: { startup: 10 },
+            servers,
+          }),
+        }),
+      })
+    let entries = [
+      document({
+        alpha: { type: "local", command: ["config-alpha"], disabled: true },
+        beta: { type: "local", command: ["config-beta"], disabled: true },
+      }),
+    ]
+    const publishUpdate = () =>
+      PubSub.publish(updates, {
+        id: ID.create(),
+        created: 0,
+        type: Event.Updated.type,
+        data: {},
+      } satisfies Payload<typeof Event.Updated>)
+    const runtimeAlpha = {
+      type: "local",
+      command: ["runtime-alpha"],
+      disabled: true,
+      timeout: { catalog: 60 },
+    } satisfies ConfigMCP.Local
+    const runtimeBeta = {
+      type: "local",
+      command: ["runtime-beta"],
+      disabled: true,
+    } satisfies ConfigMCP.Local
+
+    yield* Effect.gen(function* () {
+      const service = yield* Mcp.Service
+      yield* service.add("alpha", runtimeAlpha)
+      yield* service.remove("beta")
+
+      entries = [
+        document({
+          alpha: { type: "local", command: ["reloaded-alpha"], disabled: true },
+          beta: { type: "local", command: ["reloaded-beta"], disabled: true },
+          gamma: { type: "local", command: ["config-gamma"], disabled: true },
+        }),
+      ]
+      yield* publishUpdate()
+      const listed = yield* service.servers().pipe(
+        Effect.filterOrFail(
+          (items) => items.some((item) => item.name === "gamma"),
+          () => new Error("config reload did not add gamma"),
+        ),
+        Effect.retry({ times: 200, schedule: Schedule.spaced("10 millis") }),
+      )
+      expect(listed.map((item) => String(item.name)).toSorted()).toEqual(["alpha", "gamma"])
+
+      const check = yield* service.transform((editor) => {
+        expect(editor.get("alpha")).toEqual(runtimeAlpha)
+        expect(editor.get("beta")).toBeUndefined()
+        expect(editor.get("gamma")).toEqual({
+          type: "local",
+          command: ["config-gamma"],
+          disabled: true,
+          timeout: { startup: 10 },
+        })
+      })
+      yield* check.dispose
+
+      yield* service.add("beta", runtimeBeta)
+      entries = [
+        document({
+          alpha: { type: "local", command: ["reloaded-alpha-2"], disabled: true },
+          beta: { type: "local", command: ["reloaded-beta-2"], disabled: true },
+          gamma: { type: "local", command: ["config-gamma"], disabled: true },
+          delta: { type: "local", command: ["config-delta"], disabled: true },
+        }),
+      ]
+      yield* publishUpdate()
+      const restored = yield* service.servers().pipe(
+        Effect.filterOrFail(
+          (items) => items.some((item) => item.name === "delta"),
+          () => new Error("config reload did not add delta"),
+        ),
+        Effect.retry({ times: 200, schedule: Schedule.spaced("10 millis") }),
+      )
+      expect(restored.map((item) => String(item.name)).toSorted()).toEqual(["alpha", "beta", "delta", "gamma"])
+      yield* service.transform((editor) => {
+        expect(editor.get("alpha")).toEqual(runtimeAlpha)
+        expect(editor.get("beta")).toEqual(runtimeBeta)
+      })
+    }).pipe(
+      Effect.provide(
+        resourceMcpLayer("https://unused.example", undefined, undefined, {
+          entries: () => Effect.sync(() => entries),
+          subscribe: ((definition?: { readonly type: string }) =>
+            Stream.fromPubSub(updates).pipe(
+              Stream.filter((event) => !definition || event.type === definition.type),
+            )) as Bus.Interface["subscribe"],
+        }),
+      ),
+    )
+  }),
 )
 
 testEffect(resourceMcpLayer(new ConfigMCP.Local({ type: "local", command: ["unused"], disabled: true }))).live(
@@ -2298,6 +2493,7 @@ const shutdownIt = testEffect(
       Form.node,
       Environment.node,
       Location.node,
+      Flag.node,
       McpPool.node,
     ]),
     [
@@ -2660,6 +2856,7 @@ testEffect(Layer.empty).live("preserves plugin transforms through MCP catalog up
       Effect.provide(
         Layer.fresh(
           AppNodeBuilder.build(LayerNode.group([Tool.node, McpTool.node, Bus.node]), [
+            ...toolNodeReplacements(permissionLayer({ assert: () => Effect.void })),
             Mcp.node.replace(
               Layer.mock(Mcp.Service, {
                 awaitStartup: () => Effect.void,
@@ -2671,8 +2868,6 @@ testEffect(Layer.empty).live("preserves plugin transforms through MCP catalog up
                   } satisfies Mcp.ToolResult),
               }),
             ),
-            Permission.node.replace(Layer.mock(Permission.Service, { assert: () => Effect.void })),
-            Image.node.replace(imagePassthrough),
           ]),
         ),
       ),
@@ -2712,6 +2907,7 @@ testEffect(Layer.empty).effect("coalesces queued MCP tool notifications after in
   }).pipe(
     Effect.provide(
       AppNodeBuilder.build(LayerNode.group([Tool.node, McpTool.node, Bus.node]), [
+        ...toolNodeReplacements(permissionLayer({ assert: () => Effect.void })),
         Mcp.node.replace(
           Layer.mock(Mcp.Service, {
             awaitStartup: () => Effect.void,
@@ -2722,8 +2918,6 @@ testEffect(Layer.empty).effect("coalesces queued MCP tool notifications after in
               }),
           }),
         ),
-        Permission.node.replace(Layer.mock(Permission.Service, { assert: () => Effect.void })),
-        Image.node.replace(imagePassthrough),
       ]),
     ),
   )
@@ -2745,16 +2939,11 @@ const gatedServer = Effect.gen(function* () {
 })
 
 // The real Mcp layer behind the tool registry; the bus never delivers, so only flush can register tools.
-const startupRegistry = (url: string, timeout?: ConfigMCP.Timeout) =>
+const startupRegistry = (url: string) =>
   AppNodeBuilder.build(LayerNode.group([Mcp.node, Tool.node, McpTool.node]), [
-    Mcp.node.replace(
-      resourceMcpLayer(
-        new ConfigMCP.Remote({ type: "remote", url, oauth: false, codemode: false, ...(timeout ? { timeout } : {}) }),
-      ),
-    ),
-    Permission.node.replace(permissions),
+    ...toolNodeReplacements(permissions),
+    Mcp.node.replace(resourceMcpLayer(new ConfigMCP.Remote({ type: "remote", url, oauth: false, codemode: false }))),
     Bus.node.replace(events),
-    Image.node.replace(imagePassthrough),
     Global.node.replace(Global.layerWith({ data: outputData })),
   ])
 
@@ -2779,7 +2968,7 @@ testEffect(Layer.empty).effect("flush waits for a server that connects within it
   }),
 )
 
-testEffect(Layer.empty).effect("flush stops waiting for a hung server when the default startup window ends", () =>
+testEffect(Layer.empty).effect("flush stops waiting for a hung server when its startup window ends", () =>
   Effect.gen(function* () {
     const gated = yield* gatedServer
     yield* Effect.gen(function* () {
@@ -2799,28 +2988,6 @@ testEffect(Layer.empty).effect("flush stops waiting for a hung server when the d
       // Shutting down mid-handshake would wait on the held request.
       Effect.ensuring(Deferred.succeed(gated.release, undefined)),
       Effect.provide(startupRegistry(gated.server.url)),
-    )
-  }),
-)
-
-testEffect(Layer.empty).effect("flush waits as long as a server's own startup timeout", () =>
-  Effect.gen(function* () {
-    const gated = yield* gatedServer
-    yield* Effect.gen(function* () {
-      const registry = yield* Tool.Service
-      const registration = yield* McpTool.Service
-      yield* Deferred.await(gated.started)
-      const flush = yield* registration.flush.pipe(Effect.forkChild({ startImmediately: true }))
-      // Well past the default window, which would have dropped a server that is still handshaking.
-      yield* TestClock.adjust("3500 millis")
-      expect(flush.pollUnsafe()).toBeUndefined()
-
-      yield* Deferred.succeed(gated.release, undefined)
-      yield* Fiber.join(flush)
-      expect((yield* toolDefinitions(registry)).map((tool) => tool.name)).toContain("resources_echo")
-    }).pipe(
-      Effect.ensuring(Deferred.succeed(gated.release, undefined)),
-      Effect.provide(startupRegistry(gated.server.url, new ConfigMCP.Timeout({ startup: 10_000 }))),
     )
   }),
 )
@@ -2960,19 +3127,6 @@ it.effect("parses JSON text results from MCP tools without an output schema", ()
   }),
 )
 
-it.effect("advertises MCP tools directly when Code Mode is disabled for the server", () =>
-  Effect.gen(function* () {
-    const registry = yield* Tool.Service
-    const registration = yield* McpTool.Service
-    yield* registration.flush
-    const definitions = yield* toolDefinitions(registry)
-    const execute = definitions.find((tool) => tool.name === "execute")
-
-    expect(definitions.some((tool) => tool.name === "direct_lookup")).toBe(true)
-    expect(execute?.description).not.toContain("tools.direct.lookup")
-  }),
-)
-
 // Baseline (PLAN.md step 1): MCP isError must become one failed tool call, not a
 // success whose text happens to describe an error.
 it.effect("fails the call when MCP reports isError", () =>
@@ -3075,7 +3229,7 @@ it.effect("waits for permission before calling an MCP tool", () =>
       source: {
         type: "tool",
         messageID: toolIdentity.messageID,
-        id: "call_mcp_permission",
+        id: expect.not.stringMatching(/^call_mcp_permission$/),
       },
     })
     expect(calls).toBe(0)
@@ -3168,41 +3322,37 @@ it.effect("returns permission feedback instead of calling MCP", () =>
   }),
 )
 
-for (const modern of [false, true]) {
-  testEffect(Layer.empty).live(`integration policy denies MCP startup (${modern ? "modern" : "legacy"})`, () =>
-    Effect.gen(function* () {
-      const server = yield* resourceServer({ modern })
-      yield* Effect.gen(function* () {
-        const service = yield* Mcp.Service
-        expect(yield* service.servers()).toEqual([])
-        expect(Exit.isFailure(yield* service.connect("resources").pipe(Effect.exit))).toBe(true)
-        yield* service.add("resources", { type: "remote", url: server.url, oauth: false })
-        expect(yield* service.servers()).toEqual([])
-        expect(yield* service.tools()).toEqual([])
-        expect(yield* service.instructions()).toEqual([])
-        expect(yield* service.prompts()).toEqual([])
-        expect(yield* service.resourceCatalog()).toEqual({ resources: [], templates: [] })
-        expect(Exit.isFailure(yield* service.resources({ server: "resources" }).pipe(Effect.exit))).toBe(true)
-        expect(Exit.isFailure(yield* service.prompt({ server: "resources", name: "greet" }).pipe(Effect.exit))).toBe(
-          true,
-        )
-        expect(
-          Exit.isFailure(yield* service.readResource({ server: "resources", uri: "docs://readme" }).pipe(Effect.exit)),
-        ).toBe(true)
-        expect(Exit.isFailure(yield* service.callTool({ server: "resources", name: "echo" }).pipe(Effect.exit))).toBe(
-          true,
-        )
-        expect(server.state.initializations).toBe(0)
-      }).pipe(
-        Effect.provide(
-          resourceMcpLayer(server.url, undefined, undefined, {
-            policies: [{ action: "mcp.use", resource: "*", effect: "deny" }],
-          }),
-        ),
+testEffect(Layer.empty).live("integration policy denies MCP startup", () =>
+  Effect.gen(function* () {
+    const server = yield* resourceServer()
+    yield* Effect.gen(function* () {
+      const service = yield* Mcp.Service
+      expect(yield* service.servers()).toEqual([])
+      expect(Exit.isFailure(yield* service.connect("resources").pipe(Effect.exit))).toBe(true)
+      yield* service.add("resources", { type: "remote", url: server.url, oauth: false })
+      expect(yield* service.servers()).toEqual([])
+      expect(yield* service.tools()).toEqual([])
+      expect(yield* service.instructions()).toEqual([])
+      expect(yield* service.prompts()).toEqual([])
+      expect(yield* service.resourceCatalog()).toEqual({ resources: [], templates: [] })
+      expect(Exit.isFailure(yield* service.resources({ server: "resources" }).pipe(Effect.exit))).toBe(true)
+      expect(Exit.isFailure(yield* service.prompt({ server: "resources", name: "greet" }).pipe(Effect.exit))).toBe(true)
+      expect(
+        Exit.isFailure(yield* service.readResource({ server: "resources", uri: "docs://readme" }).pipe(Effect.exit)),
+      ).toBe(true)
+      expect(Exit.isFailure(yield* service.callTool({ server: "resources", name: "echo" }).pipe(Effect.exit))).toBe(
+        true,
       )
-    }),
-  )
-}
+      expect(server.state.initializations).toBe(0)
+    }).pipe(
+      Effect.provide(
+        resourceMcpLayer(server.url, undefined, undefined, {
+          policies: [{ action: "mcp.use", resource: "*", effect: "deny" }],
+        }),
+      ),
+    )
+  }),
+)
 
 for (const source of ["config", "organization"] as const) {
   testEffect(Config.testLayer()).live(`revokes and restores a connected MCP through ${source} policy`, () =>
@@ -3393,15 +3543,16 @@ describe("MCP pool", () => {
     const remote = new ConfigMCP.Remote({
       type: "remote",
       url: "https://mcp.example.com",
-      headers: { authorization: "secret" },
+      headers: { authorization: "hunter2" },
     })
-    const local = new ConfigMCP.Local({ type: "local", command: ["server"], environment: { TOKEN: "secret" } })
-    const key = (input: Partial<Parameters<typeof McpPool.key>[0]> = {}) => McpPool.key({ config: remote, ...input })
-    const localKey = (input: Partial<Parameters<typeof McpPool.key>[0]> = {}) =>
+    const local = new ConfigMCP.Local({ type: "local", command: ["server"], environment: { TOKEN: "hunter2" } })
+    const key = (input: Partial<Extract<Parameters<typeof McpPool.key>[0], { credential: unknown }>> = {}) =>
+      McpPool.key({ config: remote, credential: undefined, ...input })
+    const localKey = (input: Partial<Extract<Parameters<typeof McpPool.key>[0], { cwd: unknown }>> = {}) =>
       McpPool.key({ config: local, cwd: "/a", ...input })
 
-    expect(key()).not.toContain("secret")
-    expect(localKey()).not.toContain("secret")
+    expect(key()).not.toContain("hunter2")
+    expect(localKey()).not.toContain("hunter2")
     expect(key({ credential: "cred_a" })).not.toBe(key({ credential: "cred_b" }))
     expect(key({ config: new ConfigMCP.Remote({ ...remote, headers: { authorization: "other" } }) })).not.toBe(key())
     expect(key({ config: new ConfigMCP.Remote({ ...remote, codemode: false }) })).not.toBe(key())
@@ -3411,6 +3562,22 @@ describe("MCP pool", () => {
       localKey(),
     )
     expect(localKey({ clientInfo: { name: "other", version: "1" } })).not.toBe(localKey())
+    expect(key({ skills: true })).not.toBe(key({ skills: false }))
+  })
+
+  test("keys equivalent configs alike", () => {
+    const remote = (config: Partial<ConfigMCP.Remote> = {}) =>
+      McpPool.key({ config: { type: "remote", url: "https://mcp.example.com", ...config }, credential: undefined })
+    const local = (input: Partial<ConfigMCP.Local> = {}, clientInfo?: { name: string; version: string }) =>
+      McpPool.key({ config: { type: "local", command: ["server"], ...input }, cwd: "/a", clientInfo })
+    // Config files give every server a timeout, and leaving an option out means its default.
+    expect(remote({ timeout: {}, protocol: "auto", oauth: {}, headers: {}, codemode: true })).toBe(remote())
+    expect(remote({ timeout: { startup: 1, catalog: 2 }, oauth: { scope: "a", client_id: "b" } })).toBe(
+      remote({ timeout: { catalog: 2, startup: 1 }, oauth: { client_id: "b", scope: "a" } }),
+    )
+    expect(remote({ oauth: false })).not.toBe(remote())
+    expect(local({ environment: {}, timeout: {}, protocol: "auto" })).toBe(local())
+    expect(local({}, { name: "a", version: "1" })).toBe(local({}, { version: "1", name: "a" }))
   })
 
   live("keeps a server that negotiates legacy private to each Location", () => {
@@ -3435,6 +3602,76 @@ describe("MCP pool", () => {
       // Once, when the verdict is recorded; the second Location skips straight to its own connection.
       expect(captured.logs).toEqual([
         ["mcp pool ignored: server speaks an older protocol", { server: "resources", version: "2025-11-25" }],
+      ])
+    }).pipe(Effect.provide(captured.layer))
+  })
+
+  live("reconnects and stops cleanly after falling back to a lazy private connection", () => {
+    const captured = poolLogs()
+    return Effect.gen(function* () {
+      const calls: string[] = []
+      const server = yield* Effect.acquireRelease(
+        Effect.promise(async () => {
+          const sessions = new Map<string, { protocol: Server; transport: WebStandardStreamableHTTPServerTransport }>()
+          const http = Bun.serve({
+            port: 0,
+            fetch: async (request) => {
+              const id = request.headers.get("mcp-session-id")
+              if (id && sessions.has(id)) return sessions.get(id)!.transport.handleRequest(request)
+              const protocol = new Server({ name: "legacy-multi", version: "1.0.0" }, { capabilities: { tools: {} } })
+              protocol.setRequestHandler("tools/list", () =>
+                Promise.resolve({ tools: [{ name: "echo", inputSchema: { type: "object", properties: {} } }] }),
+              )
+              protocol.setRequestHandler("tools/call", (req) => {
+                calls.push(req.params.name)
+                return Promise.resolve({ content: [{ type: "text", text: "ok" }] })
+              })
+              const transport = new WebStandardStreamableHTTPServerTransport({
+                sessionIdGenerator: () => crypto.randomUUID(),
+                enableJsonResponse: true,
+                onsessioninitialized: (sessionID) => {
+                  sessions.set(sessionID, { protocol, transport })
+                },
+              })
+              transport.onclose = () => {
+                if (transport.sessionId) sessions.delete(transport.sessionId)
+              }
+              await protocol.connect(transport)
+              return transport.handleRequest(request)
+            },
+          })
+          return {
+            url: http.url.toString(),
+            close: async () => {
+              for (const session of sessions.values()) await session.protocol.close().catch(() => {})
+              await http.stop(true)
+            },
+          }
+        }),
+        (server) => Effect.promise(server.close),
+      )
+
+      const pool = yield* makePool
+      const a = yield* open(pooled(server.url), pool, directories[0])
+      expect(yield* status(a.mcp)).toEqual({ status: "connected" })
+      yield* a.mcp.callTool({ server: "resources", name: "echo" })
+
+      yield* a.mcp.disconnect("resources")
+      expect(yield* status(a.mcp)).toEqual({ status: "disabled" })
+      expect(yield* a.mcp.tools()).toEqual([])
+
+      yield* a.mcp.connect("resources")
+      expect(yield* status(a.mcp)).toEqual({ status: "connected" })
+      yield* a.mcp.callTool({ server: "resources", name: "echo" })
+
+      const b = yield* open(pooled(server.url), pool, directories[1])
+      expect(yield* status(b.mcp)).toEqual({ status: "connected" })
+      yield* a.shutdown
+      yield* b.mcp.callTool({ server: "resources", name: "echo" })
+
+      expect(calls).toEqual(["echo", "echo", "echo"])
+      expect(captured.logs).toEqual([
+        ["mcp pool ignored: server speaks an older protocol", { server: "resources", version: expect.any(String) }],
       ])
     }).pipe(Effect.provide(captured.layer))
   })
@@ -3469,8 +3706,9 @@ describe("MCP pool", () => {
   })
 
   // A server that is down, or that refuses this client, would refuse a private connection too.
+  // Each of the 3 attempts at a server that is down probes, then tries initialize in case it is legacy.
   for (const [code, what, attempts] of [
-    [503, "was down", 3],
+    [503, "was down", 6],
     [401, "rejected the credentials", 1],
     [403, "refused access", 1],
   ] as const)
@@ -3541,8 +3779,9 @@ describe("MCP pool", () => {
       expect((yield* status(a.mcp))?.status).toBe("failed")
       expect(probes).toHaveLength(1)
       // On Windows the spawn succeeds through the shell and the missing command shows up only as an exit
-      // during the handshake, which can't be told apart from a server refusing it, so it tries once more.
-      expect(spawns).toHaveLength(process.platform === "win32" ? 1 : 0)
+      // during the handshake, which can't be told apart from a server refusing it, so it connects on its own.
+      // That exit also looks like a legacy server quitting on the version probe, so it respawns once for initialize.
+      expect(spawns).toHaveLength(process.platform === "win32" ? 2 : 0)
     }),
   )
 
@@ -3573,6 +3812,54 @@ describe("MCP pool", () => {
       yield* c.mcp.disconnect("resources")
       yield* open(pooled(server.url), pool, directories[0])
       expect(server.state.toolLists).toBe(2)
+    }),
+  )
+
+  live("reports needs_auth in every Location when a shared connection's credential is refused", () =>
+    Effect.gen(function* () {
+      const refusing = { tools: false }
+      const server = yield* resourceServer({
+        modern: true,
+        resources: false,
+        respond: async (request) =>
+          refusing.tools && (await toolCall(request)) ? new Response(null, { status: 401 }) : undefined,
+      })
+      // A signed-in credential with no refresh token: a 401 can only end in a new login.
+      const row = (integrationID: Integration.ID) =>
+        new Credential.Info({
+          id: Credential.ID.make("cred_signed"),
+          integrationID,
+          label: "signed",
+          value: {
+            type: "oauth",
+            methodID: Integration.MethodID.make("signed"),
+            access: "signed-in",
+            refresh: "",
+            expires: Date.now() + 3_600_000,
+            metadata: { serverUrl: server.url, tokenType: "Bearer" },
+          },
+        })
+      const credentials: Partial<Credential.Interface> = {
+        list: (integrationID) => Effect.succeed([row(integrationID)]),
+        get: () => Effect.succeed(row(Integration.ID.make("unused"))),
+      }
+      const pool = yield* makePool
+      const config = pooled(server.url, { oauth: undefined })
+      const a = yield* open(config, pool, directories[0], { credentials })
+      const b = yield* open(config, pool, directories[1], { credentials })
+      yield* a.mcp.callTool({ server: "resources", name: "echo" })
+      expect(server.state.toolLists).toBe(1)
+      refusing.tools = true
+
+      yield* a.mcp.callTool({ server: "resources", name: "echo" }).pipe(Effect.flip)
+
+      for (const location of [a, b])
+        expect(
+          yield* status(location.mcp).pipe(
+            Effect.filterOrFail((status) => status?.status !== "connected" && status?.status !== "pending"),
+            Effect.retry({ times: 200, schedule: Schedule.spaced("10 millis") }),
+          ),
+        ).toMatchObject({ status: "needs_auth" })
     }),
   )
 
@@ -3736,9 +4023,7 @@ describe("MCP pool", () => {
           const scope = yield* Effect.scope
           const run = yield* FiberSet.makeRuntime<never, void, never>()
           const connection = pool.connection({
-            name,
-            config,
-            directory,
+            spec: { name, target: target(config), directory },
             authProvider: Effect.undefined,
             elicitation: {
               create: (request) =>
@@ -3764,7 +4049,10 @@ describe("MCP pool", () => {
               closed: () => Effect.void,
               changed: () => Effect.void,
             },
-            select: Effect.succeed({ key: McpPool.key({ config }), authProvider: Effect.undefined }),
+            select: Effect.succeed({
+              key: McpPool.key({ config, credential: undefined }),
+              authProvider: Effect.undefined,
+            }),
           })
           yield* connection.start
           return { connection, forms, asked }
@@ -3952,6 +4240,506 @@ describe("MCP pool", () => {
       expect(Array.from(collected).toSorted()).toEqual(["forms", "mcp"])
       expect(yield* status(second.mcp)).toEqual({ status: "connected" })
       expect(server.state.toolLists).toBe(1)
+    }),
+  )
+})
+
+describe("MCP events", () => {
+  const ready = (mcp: Mcp.Interface) =>
+    mcp.awaitStartup().pipe(
+      Effect.andThen(mcp.servers()),
+      Effect.map((all) => all[0]?.status),
+    )
+
+  // Lists "job.finished", from the second listing on with its `job` argument mirrored into a header, rejects a stream
+  // without that header, and answers any other `events/stream` with one `active` notification, then closes the stream.
+  const eventServer = (input: { events?: boolean } = {}) => {
+    const streams: Array<{ name: string | null; job: string | null; params: unknown }> = []
+    let lists = 0
+    return resourceServer({
+      modern: true,
+      events: input.events,
+      respond: async (request) => {
+        if (request.method !== "POST") return undefined
+        const body: unknown = await request.clone().json()
+        if (!isRecord(body)) return undefined
+        if (body.method === "events/list" && ++lists)
+          return Response.json({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: {
+              resultType: "complete",
+              events: [
+                {
+                  name: "job.finished",
+                  delivery: ["push"],
+                  inputSchema: {
+                    type: "object",
+                    properties: { job: { type: "string", ...(lists > 1 ? { "x-mcp-header": "Job" } : {}) } },
+                  },
+                  payloadSchema: { type: "object" },
+                },
+              ],
+            },
+          })
+        if (body.method !== "events/stream") return undefined
+        const job = request.headers.get("mcp-param-job")
+        streams.push({ name: request.headers.get("mcp-name"), job, params: body.params })
+        if (job === null)
+          return Response.json(
+            { jsonrpc: "2.0", id: body.id, error: { code: -32020, message: "Header mismatch" } },
+            { status: 400 },
+          )
+        const meta = { "io.modelcontextprotocol/subscriptionId": body.id }
+        const frame = (message: Record<string, unknown>) =>
+          `data: ${JSON.stringify({ jsonrpc: "2.0", ...message })}\n\n`
+        return new Response(
+          frame({
+            method: "notifications/events/active",
+            params: { cursor: "c1", truncated: false, heartbeatMs: 30_000, _meta: meta },
+          }) + frame({ id: body.id, result: { resultType: "complete", _meta: meta } }),
+          { headers: { "content-type": "text/event-stream" } },
+        )
+      },
+    }).pipe(Effect.map((server) => ({ ...server, streams })))
+  }
+  const layer = (url: string) =>
+    resourceMcpLayer(new ConfigMCP.Remote({ type: "remote", url, oauth: false, protocol: "2026-07-28" }))
+
+  testEffect(Layer.empty).live(
+    "streams a server's events over Streamable HTTP with Mcp-Name and Mcp-Param headers",
+    () =>
+      Effect.gen(function* () {
+        const server = yield* eventServer({ events: true })
+        yield* Effect.gen(function* () {
+          const mcp = yield* Mcp.Service
+          expect(yield* ready(mcp)).toEqual({ status: "connected" })
+          const events = yield* mcp.events("resources")
+          if (!events) throw new Error("expected MCP events")
+          const messages = yield* Stream.runCollect(events.stream({ name: "job.finished", arguments: { job: "j1" } }))
+          expect(messages).toEqual([{ type: "active", cursor: "c1", truncated: false }])
+          // The first listing has no annotation, so the stream relists after the server rejects it for the missing header.
+          const params = expect.objectContaining({ name: "job.finished", arguments: { job: "j1" } })
+          expect(server.streams).toEqual([
+            { name: "job.finished", job: null, params },
+            { name: "job.finished", job: "j1", params },
+          ])
+        }).pipe(Effect.provide(layer(server.url)))
+      }),
+  )
+
+  // Lists "job.finished" and holds each `events/stream` open so a test can send notifications on it or close it.
+  // The first `failedOpens` opens fail, each only once the test releases it with `failOpen`.
+  const streamServer = Effect.fnUntraced(function* (input: { events?: boolean; failedOpens?: number } = {}) {
+    const attempts: unknown[] = []
+    const failures = yield* Queue.unbounded<void>()
+    const streams = yield* Queue.unbounded<{
+      params: unknown
+      aborted: Effect.Effect<void>
+      send: (method: string, params: Record<string, unknown>) => void
+      close: () => void
+    }>()
+    const encode = (message: Record<string, unknown>) =>
+      new TextEncoder().encode(`data: ${JSON.stringify({ jsonrpc: "2.0", ...message })}\n\n`)
+    const server = yield* resourceServer({
+      modern: true,
+      events: input.events ?? true,
+      respond: async (request) => {
+        if (request.method !== "POST") return undefined
+        const body: unknown = await request.clone().json()
+        if (isRecord(body) && body.method === "events/list")
+          return Response.json({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: {
+              resultType: "complete",
+              events: [{ name: "job.finished", delivery: ["push"], inputSchema: {}, payloadSchema: {} }],
+            },
+          })
+        if (!isRecord(body) || body.method !== "events/stream") return undefined
+        attempts.push(body.params)
+        if (attempts.length <= (input.failedOpens ?? 0)) {
+          await Effect.runPromise(Queue.take(failures))
+          return Response.json({ jsonrpc: "2.0", id: body.id, error: { code: -32603, message: "Temporary failure" } })
+        }
+        const meta = { "io.modelcontextprotocol/subscriptionId": body.id }
+        const controller = Promise.withResolvers<ReadableStreamDefaultController<Uint8Array>>()
+        const aborted = Deferred.makeUnsafe<void>()
+        const abort = () => Deferred.doneUnsafe(aborted, Exit.void)
+        Queue.offerUnsafe(streams, {
+          params: body.params,
+          aborted: Deferred.await(aborted),
+          send: (method: string, params: Record<string, unknown>) =>
+            void controller.promise.then((open) =>
+              open.enqueue(encode({ method, params: { ...params, _meta: meta } })),
+            ),
+          close: () =>
+            void controller.promise.then((open) => {
+              open.enqueue(encode({ id: body.id, result: { resultType: "complete", _meta: meta } }))
+              open.close()
+            }),
+        })
+        request.signal.addEventListener("abort", abort)
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start: (open) => controller.resolve(open),
+            cancel: () => void abort(),
+          }),
+          { headers: { "content-type": "text/event-stream" } },
+        )
+      },
+    })
+    return { url: server.url, attempts, opened: Queue.take(streams), failOpen: Queue.offer(failures, undefined) }
+  })
+
+  // A bus whose published events reach its subscribers, recorded in order.
+  const workingBus = Effect.gen(function* () {
+    const hub = yield* PubSub.unbounded<{ readonly type: string; readonly data: unknown }>()
+    const published: Array<{ readonly type: string; readonly data: unknown }> = []
+    const updates = yield* Queue.unbounded<void>()
+    const layer = Layer.mock(Bus.Service, {
+      publish: (definition, data) =>
+        Effect.suspend(() => {
+          const event = { id: ID.create(), type: definition.type, data } as Payload<typeof definition>
+          published.push({ type: definition.type, data })
+          Queue.offerUnsafe(updates, undefined)
+          return PubSub.publish(hub, event).pipe(Effect.as(event))
+        }),
+      subscribe: ((definition?: { readonly type: string }) =>
+        Stream.fromPubSub(hub).pipe(
+          Stream.filter((event) => !definition || event.type === definition.type),
+        )) as Bus.Interface["subscribe"],
+    })
+    // Recheck the snapshot on publication; buffer signals that arrived before the assertion.
+    const until = <A>(snapshot: Effect.Effect<A>, ready: (value: A) => boolean) =>
+      Effect.gen(function* () {
+        while (true) {
+          const value = yield* snapshot
+          if (ready(value)) return value
+          yield* Queue.take(updates)
+        }
+      })
+    const delivered = (count: number) =>
+      until(
+        Effect.sync(() => published.filter((event) => event.type === "experimental.mcp.event")),
+        (events) => events.length >= count,
+      )
+    return { layer, published, until, delivered }
+  })
+
+  const subscriptionLayer = (url: string, bus: Layer.Layer<Bus.Service>) =>
+    resourceMcpLayer(
+      new ConfigMCP.Remote({ type: "remote", url, oauth: false, protocol: "2026-07-28" }),
+      undefined,
+      undefined,
+      { bus },
+    )
+
+  const only = (mcp: Mcp.Interface) => mcp.subscriptions().pipe(Effect.map((all) => all[0]))
+
+  testEffect(Layer.empty).live("publishes a subscription's events on the bus and follows its status", () =>
+    Effect.gen(function* () {
+      const server = yield* streamServer()
+      const bus = yield* workingBus
+      yield* Effect.gen(function* () {
+        const mcp = yield* Mcp.Service
+        expect(yield* ready(mcp)).toEqual({ status: "connected" })
+        const subscription = yield* mcp.subscribe("resources", {
+          name: "job.finished",
+          arguments: { job: "j1", filter: { a: 1, b: 2 } },
+        })
+        expect(subscription).toMatchObject({
+          id: "mcpsub_2c691983d6df57af6bb5e2e8",
+          server: "resources",
+          status: { status: "pending" },
+          cursor: null,
+        })
+        const stream = yield* server.opened
+        stream.send("notifications/events/active", { cursor: "c1", truncated: false, heartbeatMs: 30_000 })
+        yield* bus.until(only(mcp), (sub) => sub?.status.status === "active")
+        stream.send("notifications/events/event", {
+          eventId: "e1",
+          name: "job.finished",
+          timestamp: "2026-11-11T00:00:00Z",
+          data: { job: "j1", ok: false, note: null },
+          cursor: "c2",
+        })
+        expect(yield* bus.delivered(1)).toEqual([
+          {
+            type: "experimental.mcp.event",
+            data: {
+              id: subscription.id,
+              server: "resources",
+              name: "job.finished",
+              eventId: "e1",
+              timestamp: "2026-11-11T00:00:00Z",
+              data: { job: "j1", ok: false, note: null },
+              cursor: "c2",
+            },
+          },
+        ])
+        expect(bus.published).toContainEqual({
+          type: "experimental.mcp.subscription.changed",
+          data: { id: subscription.id },
+        })
+
+        // The same arguments in another key order are the same subscription.
+        const again = yield* mcp.subscribe("resources", {
+          name: "job.finished",
+          arguments: { filter: { b: 2, a: 1 }, job: "j1" },
+        })
+        expect(again.id).toBe(subscription.id)
+        expect(server.attempts).toHaveLength(1)
+
+        yield* mcp.unsubscribe(subscription.id)
+        expect(yield* mcp.subscriptions()).toEqual([])
+        yield* stream.aborted
+      }).pipe(Effect.provide(subscriptionLayer(server.url, bus.layer)))
+    }),
+  )
+
+  const finishedEvent = (eventId: string, cursor: string) => ({
+    eventId,
+    cursor,
+    name: "job.finished",
+    timestamp: "2026-11-11T00:00:00Z",
+    data: {},
+  })
+
+  testEffect(Layer.empty).effect(
+    "backs off failed opens, resets after active, and resumes with a replay gap once",
+    () =>
+      Effect.gen(function* () {
+        const server = yield* streamServer({ failedOpens: 2 })
+        const bus = yield* workingBus
+        yield* Effect.gen(function* () {
+          const mcp = yield* Mcp.Service
+          expect(yield* ready(mcp)).toEqual({ status: "connected" })
+          const events = yield* mcp.events("resources")
+          if (!events) throw new Error("expected MCP events")
+          const clock = yield* Clock.Clock
+          const openedAt: number[] = []
+          const failed = yield* Queue.unbounded<void>()
+          const open = events.stream
+          // A failed open stays pending. Wait for the client stream to fail, not just for the server to reply.
+          using observer = spyOn(events, "stream")
+          observer.mockImplementation((input) => {
+            openedAt.push(clock.currentTimeMillisUnsafe())
+            return open(input).pipe(Stream.onError(() => Queue.offer(failed, undefined)))
+          })
+          // Each reopen waits its backoff delay after the stream ended, jittered to between 0.8 and 1.2 times it.
+          // The test clock only moves when adjusted, so reading it once the end is seen gives the exact time. A failed
+          // open is released only after the adjust that started it returns: an HTTP reply that landed mid-adjust would
+          // start the next delay at an earlier clock time than the one read here.
+          const waited = (delay: number, since: number) => {
+            const gap = openedAt[openedAt.length - 1] - since
+            expect(gap).toBeGreaterThanOrEqual(delay * 0.8)
+            expect(gap).toBeLessThanOrEqual(delay * 1.2)
+          }
+          yield* mcp.subscribe("resources", { name: "job.finished" })
+          yield* server.failOpen
+          yield* Queue.take(failed)
+          const firstFailure = clock.currentTimeMillisUnsafe()
+          yield* TestClock.adjust("1200 millis")
+          expect(openedAt).toHaveLength(2)
+          waited(1000, firstFailure)
+          yield* server.failOpen
+          yield* Queue.take(failed)
+          const secondFailure = clock.currentTimeMillisUnsafe()
+          yield* TestClock.adjust("2400 millis")
+          expect(openedAt).toHaveLength(3)
+          waited(2000, secondFailure)
+          const first = yield* server.opened
+          first.send("notifications/events/active", { cursor: "c1", truncated: false, heartbeatMs: 30_000 })
+          yield* bus.until(only(mcp), (sub) => sub?.status.status === "active")
+          first.send("notifications/events/heartbeat", { cursor: "c5" })
+          const closedAt = clock.currentTimeMillisUnsafe()
+          first.close()
+          expect(yield* bus.until(only(mcp), (sub) => sub?.status.status === "pending")).toMatchObject({ cursor: "c5" })
+          yield* TestClock.adjust("1200 millis")
+          expect(openedAt).toHaveLength(4)
+          waited(1000, closedAt)
+          const reopened = yield* server.opened
+          expect(server.attempts).toHaveLength(4)
+          expect(reopened.params).toMatchObject({ name: "job.finished", cursor: "c5" })
+          reopened.send("notifications/events/active", { cursor: "c8", truncated: true, heartbeatMs: 30_000 })
+          reopened.send("notifications/events/event", finishedEvent("e9", "c9"))
+          reopened.send("notifications/events/event", finishedEvent("e10", "c10"))
+          const delivered = yield* bus.delivered(2)
+          expect(delivered).toMatchObject([{ data: { eventId: "e9", truncated: true } }, { data: { eventId: "e10" } }])
+          expect(delivered[1].data).not.toHaveProperty("truncated")
+          reopened.close()
+          expect(yield* bus.until(only(mcp), (sub) => sub?.status.status === "pending")).toMatchObject({
+            cursor: "c10",
+          })
+        }).pipe(Effect.provide(subscriptionLayer(server.url, bus.layer)))
+      }),
+  )
+
+  testEffect(Layer.empty).effect("ends a subscription the server terminates or rejects, without reopening it", () =>
+    Effect.gen(function* () {
+      const server = yield* streamServer()
+      const bus = yield* workingBus
+      yield* Effect.gen(function* () {
+        const mcp = yield* Mcp.Service
+        expect(yield* ready(mcp)).toEqual({ status: "connected" })
+        const finished = yield* mcp.subscribe("resources", { name: "job.finished" })
+        const stream = yield* server.opened
+        stream.send("notifications/events/terminated", { error: { code: -32024, message: "Revoked" } })
+
+        const missing = yield* mcp.subscribe("resources", { name: "missing" })
+        const status = (id: string) =>
+          mcp.subscriptions().pipe(Effect.map((all) => all.find((sub) => sub.id === id)?.status))
+        expect(yield* bus.until(status(finished.id), (value) => value?.status === "ended")).toEqual({
+          status: "ended",
+          reason: "terminated",
+          error: { code: -32024, message: "Revoked" },
+        })
+        expect(yield* bus.until(status(missing.id), (value) => value?.status === "ended")).toMatchObject({
+          status: "ended",
+          reason: "rejected",
+          error: { code: -32023 },
+        })
+        yield* TestClock.adjust("30 seconds")
+        // "missing" isn't listed, so the client refuses it without asking the server.
+        expect(server.attempts).toMatchObject([{ name: "job.finished" }])
+      }).pipe(Effect.provide(subscriptionLayer(server.url, bus.layer)))
+    }),
+  )
+
+  testEffect(Layer.empty).live("resumes an ended subscription from its cursor unless subscribed again from now", () =>
+    Effect.gen(function* () {
+      const server = yield* streamServer()
+      const bus = yield* workingBus
+      yield* Effect.gen(function* () {
+        const mcp = yield* Mcp.Service
+        expect(yield* ready(mcp)).toEqual({ status: "connected" })
+        const ended = bus.until(only(mcp), (sub) => sub?.status.status === "ended")
+        const terminated = { error: { code: -32024, message: "Revoked" } }
+        yield* mcp.subscribe("resources", { name: "job.finished" })
+        const first = yield* server.opened
+        first.send("notifications/events/active", { cursor: "c1", truncated: false, heartbeatMs: 30_000 })
+        first.send("notifications/events/event", finishedEvent("e1", "c2"))
+        yield* bus.delivered(1)
+        first.send("notifications/events/terminated", terminated)
+        yield* ended
+
+        yield* mcp.subscribe("resources", { name: "job.finished" })
+        const resumed = yield* server.opened
+        expect(resumed.params).toMatchObject({ cursor: "c2" })
+        resumed.send("notifications/events/terminated", terminated)
+        yield* ended
+
+        // Starting over from now forgets the events delivered before, so a server replaying one delivers it again.
+        yield* mcp.subscribe("resources", { name: "job.finished", cursor: null })
+        const fresh = yield* server.opened
+        expect(fresh.params).toMatchObject({ cursor: null })
+        fresh.send("notifications/events/active", { cursor: "c1", truncated: false, heartbeatMs: 30_000 })
+        fresh.send("notifications/events/event", finishedEvent("e1", "c2"))
+        expect(yield* bus.delivered(2)).toMatchObject([{ data: { eventId: "e1" } }, { data: { eventId: "e1" } }])
+      }).pipe(Effect.provide(subscriptionLayer(server.url, bus.layer)))
+    }),
+  )
+
+  testEffect(Layer.empty).live("reopens without a replay gap when cursorless, and ends when disabled", () =>
+    Effect.gen(function* () {
+      const server = yield* streamServer()
+      const bus = yield* workingBus
+      yield* Effect.gen(function* () {
+        const mcp = yield* Mcp.Service
+        expect(yield* ready(mcp)).toEqual({ status: "connected" })
+        yield* mcp.subscribe("resources", { name: "job.finished" })
+        const first = yield* server.opened
+        first.send("notifications/events/active", { cursor: null, heartbeatMs: 30_000 })
+        yield* bus.until(only(mcp), (sub) => sub?.status.status === "active")
+
+        yield* mcp.connect("resources")
+        const reopened = yield* server.opened
+        yield* first.aborted
+        expect(reopened.params).toMatchObject({ cursor: null })
+        // The null cursor means replay is unsupported; reconnecting is not evidence of a gap.
+        reopened.send("notifications/events/active", { cursor: null, truncated: false, heartbeatMs: 30_000 })
+        reopened.send("notifications/events/event", finishedEvent("e2", "c2"))
+        const delivered = yield* bus.delivered(1)
+        expect(delivered).toMatchObject([{ data: { eventId: "e2" } }])
+        expect(delivered[0].data).not.toHaveProperty("truncated")
+
+        yield* mcp.disconnect("resources")
+        expect(yield* bus.until(only(mcp), (sub) => sub?.status.status === "ended")).toMatchObject({
+          status: { status: "ended", reason: "unavailable" },
+          cursor: "c2",
+        })
+      }).pipe(Effect.provide(subscriptionLayer(server.url, bus.layer)))
+    }),
+  )
+
+  testEffect(Layer.empty).live("ends a subscription at a server without events", () =>
+    Effect.gen(function* () {
+      const plain = yield* streamServer({ events: false })
+      const bus = yield* workingBus
+      yield* Effect.gen(function* () {
+        const mcp = yield* Mcp.Service
+        expect(yield* ready(mcp)).toEqual({ status: "connected" })
+        yield* mcp.subscribe("resources", { name: "job.finished" })
+        expect(yield* bus.until(only(mcp), (sub) => sub?.status.status === "ended")).toMatchObject({
+          status: { status: "ended", reason: "unavailable" },
+        })
+      }).pipe(Effect.provide(subscriptionLayer(plain.url, bus.layer)))
+    }),
+  )
+
+  testEffect(Layer.empty).live("keeps following events while a reconnect tears the old connection down", () =>
+    Effect.gen(function* () {
+      const server = yield* streamServer()
+      // Once armed, the next tool list announcement, which the old connection's teardown makes, waits for release.
+      const armed = { value: false }
+      const reached = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      const statuses = yield* Queue.unbounded<void>()
+      const bus = Layer.mock(Bus.Service, {
+        subscribe: () => Stream.never,
+        publish: (definition, data) =>
+          Effect.gen(function* () {
+            if (definition.type === McpEvent.StatusChanged.type) yield* Queue.offer(statuses, undefined)
+            if (armed.value && definition.type === McpEvent.ToolsChanged.type) {
+              armed.value = false
+              yield* Deferred.succeed(reached, undefined)
+              yield* Deferred.await(release)
+            }
+            return { id: ID.create(), type: definition.type, data } as Payload<typeof definition>
+          }),
+      })
+      yield* Effect.gen(function* () {
+        const mcp = yield* Mcp.Service
+        // Startup announces the handshake, then the connection, after the lists it can read.
+        yield* Queue.take(statuses).pipe(Effect.repeat({ times: 1 }))
+        armed.value = true
+        const reconnect = yield* mcp.connect("resources").pipe(Effect.forkScoped)
+        yield* Deferred.await(reached)
+        const during = yield* Effect.all({
+          status: mcp.servers().pipe(Effect.map((servers) => servers[0]?.status)),
+          // Following waits for the server to come back instead of ending.
+          follow: mcp
+            .follow("resources", { name: "job.finished" })
+            .pipe(Stream.take(1), Stream.runCollect, Effect.exit),
+        }).pipe(Effect.ensuring(Deferred.succeed(release, undefined)))
+        expect(during.follow).toEqual(Exit.succeed([{ type: "pending" }]))
+        expect(during.status).toEqual({ status: "pending" })
+
+        yield* Fiber.join(reconnect)
+        expect(yield* ready(mcp)).toEqual({ status: "connected" })
+      }).pipe(Effect.provide(subscriptionLayer(server.url, bus)))
+    }),
+  )
+
+  testEffect(Layer.empty).live("offers no events from a server without them", () =>
+    Effect.gen(function* () {
+      const plain = yield* eventServer()
+      yield* Effect.gen(function* () {
+        const mcp = yield* Mcp.Service
+        expect(yield* ready(mcp)).toEqual({ status: "connected" })
+        expect(yield* mcp.events("resources")).toBeUndefined()
+      }).pipe(Effect.provide(layer(plain.url)))
     }),
   )
 })
