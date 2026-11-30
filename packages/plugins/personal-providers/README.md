@@ -6,22 +6,34 @@ upgrades only need this package to keep compiling against `@opencode/plugin`.
 
 ## Run
 
-```powershell
-.\packages\plugins\personal-providers\script\opencode-upgrade.ps1 --standalone
-```
+The plugin is always loaded from source, never compiled in. Any opencode binary that
+starts with `OPENCODE_CONFIG` pointing at [`opencode.jsonc`](opencode.jsonc) reads
+`./src/plugin.ts` from this folder on launch. That overlay only registers this package
+as a plugin (`"plugins": ["./"]`). The provider entries stay in the shared
+`~/.config/opencode/opencode.jsonc` in the legacy `provider`/`npm`/`options` shape, which
+upstream migrates automatically.
 
-The launcher sets `OPENCODE_CONFIG` to [`opencode.jsonc`](opencode.jsonc). That overlay only
-registers this package as a plugin. The provider entries stay in the shared global config
-(`%OPENCODE_CONFIG_DIR%\opencode.jsonc`, else `~/.config/opencode/opencode.jsonc`) in the legacy `provider`/`npm`/`options` shape, which
-upstream migrates automatically, so the `personal-edits` binary keeps working against the
-same file. Use `--standalone` so the server inherits the overlay. The default background
-service is shared and does not see it.
+| What changed | What to do |
+|---|---|
+| Anything in this package (pulled or edited) | Restart opencode. No rebuild. |
+| opencode core (`packages/core`, `cli`, `tui`, server, ...) | Rebuild the exe |
 
-For the compiled build (what Dispatch's Recompile builds), run from `packages/cli`:
+There are two ways to launch it:
+
+- **Compiled exe (normal use).** Set the user env var `OPENCODE_CONFIG` to this machine's
+  path to `opencode.jsonc`, then run `opencode`. The path is machine-specific: on another
+  computer it must match where that repo lives. Check it with
+  `[Environment]::GetEnvironmentVariable('OPENCODE_CONFIG','User')`.
+- **Source launcher (developing core).**
+  `.\packages\plugins\personal-providers\script\opencode-upgrade.ps1 --standalone`.
+  It sets `OPENCODE_CONFIG` for the session and runs core from source too. Use
+  `--standalone` so the server inherits the overlay; the default background service is
+  shared and does not see it.
+
+To rebuild the exe (what Dispatch's Recompile does), run from `packages/cli`:
 `$env:OPENCODE_CHANNEL='personal-edits'; bunx bun@1.4.4 run script/build.ts --single --skip-web-ui --skip-install`.
 The channel pins the DB to `opencode-personal-edits.db`. The exe lands in
-`dist/cli-windows-x64/bin` and loads this plugin only when the user env var `OPENCODE_CONFIG`
-points at `opencode.jsonc` here.
+`dist/cli-windows-x64/bin`. Only needed for core changes, not for this plugin.
 
 The launcher runs Bun **1.4.4** (`packageManager` in the root `package.json`) through
 `bunx`. Under Bun 1.3.x, resolve errors are not `instanceof Error`, so upstream's plugin host
