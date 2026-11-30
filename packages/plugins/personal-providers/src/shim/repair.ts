@@ -21,7 +21,7 @@
 //      right-greedy boundary and RE-ENCODES each value with JSON.stringify, so
 //      the output is valid by construction. Fixes B, C and D together.
 //
-// Shared by every shim provider (ServiceNow, Power Automate, cdp, cdp-web).
+// Shared by every shim provider (ServiceNow, cdp, cdp-web).
 
 /** Valid JSON string escape follow-characters. */
 const VALID_JSON_ESCAPE = new Set(['"', "\\", "/", "b", "f", "n", "r", "t", "u"])

@@ -222,4 +222,4 @@ const table = sqliteTable("session", {
 
 ## Personal Providers (fork-only)
 
-- ServiceNow / Power Automate / CDP / CDP-Web providers live in `packages/plugins/personal-providers` as an external plugin. Do not add them to core. See its [README](packages/plugins/personal-providers/README.md) before changing provider loading, and `docs/providers/cdp-web.md` there before debugging those providers.
+- ServiceNow / CDP / CDP-Web providers live in `packages/plugins/personal-providers` as an external plugin. Do not add them to core. See its [README](packages/plugins/personal-providers/README.md) before changing provider loading, and `docs/providers/cdp-web.md` there before debugging those providers.

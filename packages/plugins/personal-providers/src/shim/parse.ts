@@ -11,7 +11,7 @@ const log = Log.create({ service: "shim" })
 
 // Response parsing for the text-based tool-calling shim.
 //
-// The underlying providers (ServiceNow Now Assist, Power Automate, ...) are
+// The underlying providers (ServiceNow Now Assist, cdp, ...) are
 // text-in / text-out. The model is instructed via the system prompt to emit a
 // JSON object when it wants to call a tool. This module detects and extracts
 // those tool calls from the raw text response.
@@ -34,7 +34,7 @@ export type ParsedResponse =
 export type ToolSchemas = Readonly<Record<string, JSONSchema7>>
 
 // Attempts to parse a string as a single tool-call JSON object. Handles
-// markdown code fences and both canonical and GPT-5 variant formats.
+// markdown code fences and both the canonical and the tool-name-as-type formats.
 function trySingleToolCall(s: string): ToolCall | null {
   // Strip markdown code fences e.g. ```json\n{...}\n```
   const fenceMatch = s.match(/^```(?:json)?\s*\n?([\s\S]*?)\n?```\s*$/)
@@ -49,7 +49,7 @@ function trySingleToolCall(s: string): ToolCall | null {
     ) {
       return { name: parsed.name, id: parsed.id, input: JSON.stringify(parsed.input ?? {}) }
     }
-    // [LUMEN PATCH — see /CLAUDE.md "Custom Core Patches"] GPT-5 (Power Automate) variant:
+    // Tool-name-as-type variant (seen from text-shim models):
     // {"type":"<toolName>","id":"...","input":{...}} — the tool name is in `type`, there is
     // no canonical `name`. Upstream drops this as plain text so the call never fires. Accept
     // a non-"tool_call" string `type` carrying an `input` field as the tool call.

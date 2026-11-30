@@ -3,7 +3,7 @@
   "name": "@opencode/plugin-personal-providers",
   "version": "0.0.0",
   "private": true,
-  "description": "ServiceNow, Power Automate, CDP and CDP-Web (M365/Word Copilot) providers loaded as an external OpenCode plugin",
+  "description": "ServiceNow, CDP and CDP-Web (M365/Word Copilot) providers loaded as an external OpenCode plugin",
   "type": "module",
   "exports": {
     ".": "./src/plugin.ts",

@@ -1,6 +1,6 @@
 # Personal providers
 
-ServiceNow, Power Automate, CDP and CDP-Web (M365 / Word Copilot) providers, loaded into
+ServiceNow, CDP and CDP-Web (M365 / Word Copilot) providers, loaded into
 the `upgrade-v2` build as an external plugin. **There are no edits to core.** Upstream
 upgrades only need this package to keep compiling against `@opencode/plugin`.
 
@@ -11,8 +11,8 @@ upgrades only need this package to keep compiling against `@opencode/plugin`.
 ```
 
 The launcher sets `OPENCODE_CONFIG` to [`opencode.jsonc`](opencode.jsonc). That overlay only
-registers this package as a plugin. The provider entries stay in the shared
-`~/.config/opencode/opencode.jsonc` in the legacy `provider`/`npm`/`options` shape, which
+registers this package as a plugin. The provider entries stay in the shared global config
+(`%OPENCODE_CONFIG_DIR%\opencode.jsonc`, else `~/.config/opencode/opencode.jsonc`) in the legacy `provider`/`npm`/`options` shape, which
 upstream migrates automatically, so the `personal-edits` binary keeps working against the
 same file. Use `--standalone` so the server inherits the overlay. The default background
 service is shared and does not see it.
@@ -31,7 +31,7 @@ fails to load any local plugin directory.
 
 | Hook | Purpose |
 |---|---|
-| `aisdk` `sdk` | Maps the four config package names to our `LanguageModelV3` factories. It runs before the host's npm loader, so nothing is fetched from the registry. It restores cdp-web's `timeout` (seconds), which the host otherwise reserves as a whole-request timeout in ms. |
+| `aisdk` `sdk` | Maps the three config package names to our `LanguageModelV3` factories. It runs before the host's npm loader, so nothing is fetched from the registry. It restores cdp-web's `timeout` (seconds), which the host otherwise reserves as a whole-request timeout in ms. |
 | `session` `model.request` | Sends the session ID as `x-opencode-session-id`. One model instance serves every session, so cdp-web binds tabs per call and persists the Copilot conversation ref and token totals in `<state>/cdp-web-sessions/` ([`session-store.ts`](src/cdp-web/session-store.ts)). |
 | `shell` `create.before` | Ambient `PYTHON_VENV`: puts the venv `Scripts`/`bin` on PATH, using the existing `Path` casing, and sets `VIRTUAL_ENV`. |
 | setup cleanup | Releases this process's cdp-web tab claims on a clean exit. |

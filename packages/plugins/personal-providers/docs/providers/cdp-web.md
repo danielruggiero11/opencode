@@ -1,6 +1,6 @@
 # Browser- and shim-based provider findings
 
-Reference material for the `cdp-web`, `cdp`, `servicenow`, and `powerautomate`
+Reference material for the `cdp-web`, `cdp` and `servicenow`
 providers. These are root causes that were expensive to find and are not
 obvious from the code. Read on demand; do not inline into `AGENTS.md`.
 
@@ -41,7 +41,7 @@ model behavior, not an opencode bug — the tool passes the command faithfully.
 
 ## Tool-call parsing on text-shim providers
 
-Providers that transport tool calls as plain text (ServiceNow, Power Automate,
+Providers that transport tool calls as plain text (ServiceNow,
 `cdp`, `cdp-web` DOM path) receive JSON that the chat pipeline has mangled.
 
 - `shim/repair.ts` holds the shared repair ladder: `repairJsonLines`

@@ -4,7 +4,6 @@ import { createCDP } from "./cdp/index"
 import { createCDPWeb } from "./cdp-web/index"
 import { releaseOwnClaims } from "./cdp-web/claims"
 import { SESSION_HEADER } from "./cdp-web/session-store"
-import { createPowerAutomate } from "./powerautomate/index"
 import { createServiceNow } from "./servicenow/index"
 
 // Config `npm` names (legacy `provider` entries migrate to `package`). The
@@ -12,7 +11,6 @@ import { createServiceNow } from "./servicenow/index"
 // keeps it from trying to install them from the registry.
 const factories: Record<string, (options: Record<string, any>) => unknown> = {
   "@opencode-ai/servicenow-provider": createServiceNow,
-  "@opencode-ai/powerautomate-provider": createPowerAutomate,
   "@opencode-ai/cdp-provider": createCDP,
   "@opencode-ai/cdp-web-provider": createCDPWeb,
 }

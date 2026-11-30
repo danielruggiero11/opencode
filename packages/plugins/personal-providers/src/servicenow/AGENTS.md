@@ -46,7 +46,7 @@ like client bugs:
 - `../shim/model.ts` emits that leading prose as a text part before tool-call parts in
   both `doGenerate` and `doStream`.
 
-`../shim/` is shared with the `powerautomate` provider, so changes there affect both.
+`../shim/` is shared with the `cdp` and `cdp-web` providers, so changes there affect them too.
 The unrelated `../cdp/model.ts` contains a stale copy of an older tool-use block; it is
 not on this path and is intentionally divergent.
 

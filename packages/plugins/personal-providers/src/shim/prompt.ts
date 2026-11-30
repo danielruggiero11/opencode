@@ -4,7 +4,7 @@ import type { LanguageModelV3CallOptions } from "@ai-sdk/provider"
 //
 // Converts the AI SDK's structured prompt (system/user/assistant/tool messages
 // plus tool definitions) into a single text string that a text-in / text-out
-// backend (ServiceNow Now Assist, Power Automate, ...) can consume. The
+// backend (ServiceNow Now Assist, ...) can consume. The
 // underlying model is Claude-family and follows JSON tool-call instructions
 // reliably, so tools are described in a system-prompt block.
 

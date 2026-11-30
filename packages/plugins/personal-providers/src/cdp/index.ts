@@ -7,7 +7,7 @@
  * becomes per-message, not per-session.
  *
  * Tool calls use the same prompt instructions and parseResponse() logic as the
- * shim providers (PowerAutomate, ServiceNow).
+ * shim provider (ServiceNow).
  */
 import type { LanguageModelV3 } from "@ai-sdk/provider"
 import { CDPLanguageModel } from "./model"
