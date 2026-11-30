@@ -86,6 +86,30 @@ describe("shim tool-call repair", () => {
     expect(parseResponse(raw).type).toBe("text")
   })
 
+  // Observed live on servicenow/claude-opus-5-5: nine valid-JSON subagent calls
+  // with `type` set to the tool name. They used to surface as prose and end the
+  // turn silently; now each is emitted with a non-JSON input so core fails it
+  // back to the model as malformed and the model can reissue it.
+  test("a wrong type with a real name is rejected with feedback, not dropped", () => {
+    const raw =
+      '{"type":"subagent","name":"subagent","id":"sa1","input":{"agent":"general","description":"Trim Attic CLAUDE.md","prompt":"Repo: C:\\\\Users\\\\drugg\\\\Attic\\\\ Python: \\"$env:python_venv\\\\Scripts\\\\python.exe\\"."}}\n' +
+      '{"type":"subagent","name":"subagent","id":"sa2","input":{"agent":"general","description":"Trim Lumen","prompt":"x"}}'
+    const parsed = parseResponse(raw)
+    expect(parsed.type).toBe("tool_calls")
+    if (parsed.type !== "tool_calls") return
+    expect(parsed.calls.map((c) => [c.name, c.id, c.rejected])).toEqual([
+      ["subagent", "sa1", true],
+      ["subagent", "sa2", true],
+    ])
+    expect(() => JSON.parse(parsed.calls[0].input)).toThrow()
+    expect(parsed.calls[0].input).toContain('must be "tool_call"')
+    expect(parsed.calls[0].input).toContain("Trim Attic CLAUDE.md")
+  })
+
+  test("tool name in type with no name field still executes", () => {
+    expect(firstInput('{"type":"read","id":"r","input":{"path":"a.ts"}}')).toEqual({ path: "a.ts" })
+  })
+
   test("a no-argument tool call still parses", () => {
     expect(firstInput('{"type":"tool_call","name":"todowrite","id":"g","input":{}}')).toEqual({})
   })

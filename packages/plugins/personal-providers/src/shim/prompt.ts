@@ -92,7 +92,8 @@ export function buildPrompt(options: LanguageModelV3CallOptions, opts?: { preamb
             parts.push((p as { type: "text"; text: string }).text)
           } else if (p.type === "tool-call") {
             const tc = p as { type: "tool-call"; toolCallId: string; toolName: string; input: unknown }
-            const inputObj = typeof tc.input === "string" ? JSON.parse(tc.input) : tc.input
+            // A rejected call carries a diagnostic string, not JSON; replay it as-is.
+            const inputObj = typeof tc.input === "string" ? replayInput(tc.input) : tc.input
             parts.push(JSON.stringify({ type: "tool_call", name: tc.toolName, id: tc.toolCallId, input: inputObj }))
           }
         }
@@ -139,4 +140,12 @@ export function buildPrompt(options: LanguageModelV3CallOptions, opts?: { preamb
 
   if (turns.length > 0) sections.push(turns.join("\n\n"))
   return sections.join("\n\n")
+}
+
+function replayInput(input: string): unknown {
+  try {
+    return JSON.parse(input)
+  } catch {
+    return input
+  }
 }

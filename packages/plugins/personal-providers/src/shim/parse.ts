@@ -17,7 +17,9 @@ const log = Log.create({ service: "shim" })
 // those tool calls from the raw text response.
 
 // Parsed result of a model response — supports multiple tool calls.
-export type ToolCall = { readonly name: string; readonly id: string; readonly input: string }
+// `rejected` marks a call emitted only so core fails it back to the model; its
+// `input` is a diagnostic, not JSON.
+export type ToolCall = { readonly name: string; readonly id: string; readonly input: string; readonly rejected?: boolean }
 export type ParsedResponse =
   | { readonly type: "text"; readonly text: string; readonly thinking?: string }
   | {
@@ -48,6 +50,24 @@ function trySingleToolCall(s: string): ToolCall | null {
       typeof parsed.id === "string"
     ) {
       return { name: parsed.name, id: parsed.id, input: JSON.stringify(parsed.input ?? {}) }
+    }
+    // Wrong `type` with a real `name`, e.g. {"type":"subagent","name":"subagent",...}.
+    // Dropping it as prose ended the turn silently, so emit it with a non-JSON
+    // input instead: core fails it as malformed and returns this text to the
+    // model as the tool error, giving it a step to reissue the call.
+    if (
+      typeof parsed.type === "string" &&
+      parsed.type !== "tool_call" &&
+      typeof parsed.name === "string" &&
+      "input" in parsed
+    ) {
+      const id = typeof parsed.id === "string" ? parsed.id : `call_${parsed.name}`
+      return {
+        name: parsed.name,
+        id,
+        input: `Invalid tool call format: "type" was ${JSON.stringify(parsed.type)} but must be "tool_call", so this call was not executed. Reissue it with "type":"tool_call" and everything else unchanged. Original call: ${candidate}`,
+        rejected: true,
+      }
     }
     // Tool-name-as-type variant (seen from text-shim models):
     // {"type":"<toolName>","id":"...","input":{...}} — the tool name is in `type`, there is
@@ -88,7 +108,7 @@ export function parseResponse(raw: string, thinking?: string, schemas?: ToolSche
 
   // Try the full response as a single tool call first
   const fromFull = trySingleToolCall(raw)
-  if (fromFull) return { type: "tool_calls", calls: [fromFull], thinking }
+  if (fromFull) return { type: "tool_calls", calls: logRejected([fromFull]), thinking }
 
   // Collect all tool calls found across lines
   const calls: ToolCall[] = []
@@ -156,8 +176,8 @@ export function parseResponse(raw: string, thinking?: string, schemas?: ToolSche
   // line (e.g. two tool calls separated by space with no newline between them).
   const embeddedCalls = extractEmbeddedToolCalls(raw)
   if (embeddedCalls.length > calls.length)
-    return { type: "tool_calls", calls: embeddedCalls, thinking, text: leadingProse(raw) }
-  if (calls.length > 0) return { type: "tool_calls", calls, thinking, text: leadingProse(raw) }
+    return { type: "tool_calls", calls: logRejected(embeddedCalls), thinking, text: leadingProse(raw) }
+  if (calls.length > 0) return { type: "tool_calls", calls: logRejected(calls), thinking, text: leadingProse(raw) }
 
   // Claude-family models sometimes fall back to their native XML tool-call
   // syntax despite the JSON instructions. Those blocks are unambiguous, so they
@@ -201,6 +221,13 @@ export function parseResponse(raw: string, thinking?: string, schemas?: ToolSche
   // the log alone instead of requiring the user to paste the rendered prose.
   log.error(`tool call intended but unrecoverable, surfacing as text (${raw.length} chars): ${raw.slice(0, 400)}`)
   return { type: "text", text: raw, thinking }
+}
+
+function logRejected(calls: ToolCall[]) {
+  const rejected = calls.filter((c) => c.rejected)
+  if (rejected.length > 0)
+    log.error(`rejected ${rejected.length} tool call(s) with a non-"tool_call" type: ${rejected.map((c) => c.name).join(", ")}`)
+  return calls
 }
 
 // Returns the prose that precedes the first tool call, or undefined when the

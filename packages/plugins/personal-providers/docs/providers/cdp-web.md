@@ -60,6 +60,15 @@ Providers that transport tool calls as plain text (ServiceNow,
   XML has no call id, so one is generated, and parameter values are typed
   against the tool's input schema (string properties stay raw text, others are
   JSON-decoded). The prompt also tells the model not to use XML.
+- A valid call with the wrong `type` but a real `name` (observed live:
+  `{"type":"subagent","name":"subagent",...}`) is rejected with feedback, not
+  dropped. `shim/parse.ts` emits it with `rejected: true` and a non-JSON
+  diagnostic as its `input`; core's AI SDK bridge fails it as malformed
+  (`tool-input-error`), returns the diagnostic to the model, and continues the
+  turn so the model can reissue it. Each rejection logs `service=shim rejected`.
+  `shim/prompt.ts` replays a non-JSON input as a string so the retry step does
+  not throw. A non-`tool_call` `type` with no `name` is still treated as the
+  tool name and executed.
 - Leading prose ends at the first line that opens a JSON object or invoke block,
   not at the first `{`, so inline JSON snippets in a report are not cut off.
 - Regression coverage: `test/shim-parse-repair.test.ts` in this package.
