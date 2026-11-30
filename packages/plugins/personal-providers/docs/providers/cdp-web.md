@@ -54,7 +54,15 @@ Providers that transport tool calls as plain text (ServiceNow, Power Automate,
   `Missing key at ["content"]` errors.
 - Reconstruction is shape-driven (`"key":` boundaries), not character-driven,
   because character-level quote repair is undecidable.
-- Regression coverage: `packages/opencode/test/provider/shim-parse-repair.test.ts`.
+- Claude-family models sometimes ignore the JSON format and emit their native XML
+  tool calls (`invoke`/`parameter` blocks, optionally `antml:`-prefixed inside a
+  `function_calls` wrapper). `shim/parse.ts` executes those as a fallback. The
+  XML has no call id, so one is generated, and parameter values are typed
+  against the tool's input schema (string properties stay raw text, others are
+  JSON-decoded). The prompt also tells the model not to use XML.
+- Leading prose ends at the first line that opens a JSON object or invoke block,
+  not at the first `{`, so inline JSON snippets in a report are not cut off.
+- Regression coverage: `test/shim-parse-repair.test.ts` in this package.
 
 The WebSocket path does not need repair — SignalR frames carry properly escaped
 JSON, so it uses the clean parser directly.

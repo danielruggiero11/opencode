@@ -39,6 +39,7 @@ Rules:
 - Therefore never end a response by describing an action you have not taken. If you write "let me read X", "next I'll check Y", or "before wiring these in", the tool call for that action MUST be in the same response.
 - If you have findings to report AND more work to do, include the tool call. Report once the work is actually finished.
 - Prefer emitting only the raw JSON, with no surrounding prose. If you do include a brief summary, put each tool call on its own line after it — the call still executes.
+- Never call tools with XML tags (function_calls, invoke, parameter). Only the JSON line format above is the tool-call format here.
 - After tool results are provided you may call another tool or give your final text answer.
 - Batch independent tool calls into a single response. Sequence calls that depend on an earlier result.
 - To make multiple tool calls in one response, output each JSON object on its own line (one per line, no array wrapper):

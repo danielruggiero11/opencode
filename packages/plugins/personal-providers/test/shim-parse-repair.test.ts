@@ -108,4 +108,81 @@ describe("shim tool-call repair", () => {
     if (parsed.type !== "tool_calls") return
     expect(parsed.text).toBe("Updating the route now.")
   })
+
+  // An inline JSON snippet in prose used to be treated as the start of the
+  // first call, cutting the report off mid-sentence.
+  test("an inline brace in prose does not truncate the leading text", () => {
+    const raw =
+      'The parser only recognizes `{"type":"tool_call"}` lines.\n{"type":"tool_call","name":"read","id":"r","input":{"path":"a.ts"}}'
+    const parsed = parseResponse(raw)
+    expect(parsed.type).toBe("tool_calls")
+    if (parsed.type !== "tool_calls") return
+    expect(parsed.text).toBe('The parser only recognizes `{"type":"tool_call"}` lines.')
+  })
+})
+
+// Tags are assembled at runtime so this file never contains a literal invoke
+// block that a shim-provider session could mistake for a call while editing it.
+const open = (tag: string, name: string) => `<${tag} name="${name}">`
+const close = (tag: string) => `</${tag}>`
+const invoke = (name: string, params: Record<string, string>, prefix = "") =>
+  open(prefix + "invoke", name) +
+  "\n" +
+  Object.entries(params)
+    .map(([k, v]) => open(prefix + "parameter", k) + v + close(prefix + "parameter"))
+    .join("\n") +
+  "\n" +
+  close(prefix + "invoke")
+
+describe("shim XML invoke fallback", () => {
+  // The exact output observed live on servicenow/claude-opus-5-5.
+  test("bare invoke blocks become tool calls", () => {
+    const raw =
+      invoke("read", { path: "C:\\Users\\drugg\\OneDrive\\Scripts\\Dispatch\\CLAUDE.md" }) +
+      "\n" +
+      invoke("shell", {
+        command: "git log -1 --format='%H%n%an <%ae>%n%cn <%ce>%n%cd' --date=iso origin/personal",
+        workdir: "C:\\Users\\drugg\\Documents\\GitHub\\opencode",
+      })
+    const parsed = parseResponse(raw)
+    expect(parsed.type).toBe("tool_calls")
+    if (parsed.type !== "tool_calls") return
+    expect(parsed.calls.map((c) => c.name)).toEqual(["read", "shell"])
+    expect(JSON.parse(parsed.calls[0].input)).toEqual({ path: "C:\\Users\\drugg\\OneDrive\\Scripts\\Dispatch\\CLAUDE.md" })
+    expect(JSON.parse(parsed.calls[1].input)).toEqual({
+      command: "git log -1 --format='%H%n%an <%ae>%n%cn <%ce>%n%cd' --date=iso origin/personal",
+      workdir: "C:\\Users\\drugg\\Documents\\GitHub\\opencode",
+    })
+    expect(new Set(parsed.calls.map((c) => c.id)).size).toBe(2)
+  })
+
+  test("prefixed invokes inside a wrapper are recovered with leading prose", () => {
+    const raw =
+      "Checking the file.\n" +
+      "<function_calls>\n" +
+      invoke("read", { path: "a.ts" }, "antml:") +
+      "\n</function_calls>"
+    const parsed = parseResponse(raw)
+    expect(parsed.type).toBe("tool_calls")
+    if (parsed.type !== "tool_calls") return
+    expect(parsed.text).toBe("Checking the file.")
+    expect(JSON.parse(parsed.calls[0].input)).toEqual({ path: "a.ts" })
+  })
+
+  test("the schema decides parameter types", () => {
+    const raw = invoke("write", { content: "42", limit: "5", options: '{"a":true}' })
+    const parsed = parseResponse(raw, undefined, {
+      write: {
+        type: "object",
+        properties: { content: { type: "string" }, limit: { type: "integer" }, options: { type: "object" } },
+      },
+    })
+    expect(parsed.type).toBe("tool_calls")
+    if (parsed.type !== "tool_calls") return
+    expect(JSON.parse(parsed.calls[0].input)).toEqual({ content: "42", limit: 5, options: { a: true } })
+  })
+
+  test("prose without invoke blocks stays text", () => {
+    expect(parseResponse("The model used the invoke tag format here.").type).toBe("text")
+  })
 })

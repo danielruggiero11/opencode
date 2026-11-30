@@ -1,3 +1,4 @@
+import type { JSONSchema7 } from "@ai-sdk/provider"
 import { stripZeroWidth } from "./braces"
 import { repairJsonLines, reconstructToolCalls } from "./repair"
 import { Log } from "../log"
@@ -27,6 +28,10 @@ export type ParsedResponse =
       // response that both reports findings and acts does not lose the report.
       readonly text?: string
     }
+
+// Tool input schemas by tool name. Optional: without them, XML invoke
+// parameters are typed heuristically instead of against the schema.
+export type ToolSchemas = Readonly<Record<string, JSONSchema7>>
 
 // Attempts to parse a string as a single tool-call JSON object. Handles
 // markdown code fences and both canonical and GPT-5 variant formats.
@@ -66,7 +71,7 @@ function trySingleToolCall(s: string): ToolCall | null {
 // `repair` is internal: stage 1 below re-enters this function with the repaired
 // text and must NOT re-run the ladder, or an unrecoverable payload logs once per
 // level of recursion and reports the same failure several times.
-export function parseResponse(raw: string, thinking?: string, repair = true): ParsedResponse {
+export function parseResponse(raw: string, thinking?: string, schemas?: ToolSchemas, repair = true): ParsedResponse {
   // Defensive: ensure raw is always a string even if upstream typing is bypassed
   if (typeof raw !== "string") {
     raw = raw != null ? JSON.stringify(raw) : ""
@@ -154,6 +159,15 @@ export function parseResponse(raw: string, thinking?: string, repair = true): Pa
     return { type: "tool_calls", calls: embeddedCalls, thinking, text: leadingProse(raw) }
   if (calls.length > 0) return { type: "tool_calls", calls, thinking, text: leadingProse(raw) }
 
+  // Claude-family models sometimes fall back to their native XML tool-call
+  // syntax despite the JSON instructions. Those blocks are unambiguous, so they
+  // execute instead of surfacing as prose.
+  const invoked = extractInvokeCalls(raw, schemas)
+  if (invoked.length > 0) {
+    log.error(`recovered ${invoked.length} XML invoke tool call(s): ${invoked.map((c) => c.name).join(", ")}`)
+    return { type: "tool_calls", calls: invoked, thinking, text: leadingProse(raw) }
+  }
+
   // Nothing parsed as-is. Only escalate when the model clearly INTENDED a tool
   // call: the marker AND a `name` field, which every real call carries. Prose
   // that merely mentions `{"type":"tool_call"}` while discussing the protocol
@@ -167,7 +181,7 @@ export function parseResponse(raw: string, thinking?: string, repair = true): Pa
   // here falls through to stage 2 instead of re-running the whole ladder.
   const repaired = repairJsonLines(raw)
   if (repaired !== raw) {
-    const afterRepair = parseResponse(repaired, thinking, false)
+    const afterRepair = parseResponse(repaired, thinking, schemas, false)
     if (afterRepair.type === "tool_calls") {
       log.error(`recovered ${afterRepair.calls.length} tool call(s) via backslash repair: ${afterRepair.calls.map((c) => c.name).join(", ")}`)
       return afterRepair
@@ -189,11 +203,14 @@ export function parseResponse(raw: string, thinking?: string, repair = true): Pa
   return { type: "text", text: raw, thinking }
 }
 
-// Returns the prose that precedes the first JSON object in the response, or
-// undefined when the response starts with a tool call. Only the leading span is
-// captured; text interleaved between or trailing after calls is discarded.
+// Returns the prose that precedes the first tool call, or undefined when the
+// response starts with one. The boundary is the first line that opens a JSON
+// object or an XML invoke block: an inline brace in prose (a `{"type":...}`
+// snippet in backticks) used to cut the report off mid-sentence. Only the
+// leading span is captured; text between or after calls is discarded.
 function leadingProse(raw: string): string | undefined {
-  const idx = raw.indexOf("{")
+  const lineStart = raw.search(/^[ \t]*(?:\{|<(?:antml:)?(?:function_calls|invoke)\b)/m)
+  const idx = lineStart >= 0 ? lineStart : raw.search(/\{\s*"type"\s*:\s*"/)
   if (idx <= 0) return undefined
   const prose = raw.slice(0, idx).trim()
   return prose.length > 0 ? prose : undefined
@@ -227,6 +244,41 @@ function extractEmbeddedToolCalls(raw: string): ToolCall[] {
     if (calls.length > 0) break
   }
   return calls
+}
+
+const INVOKE = /<(?:antml:)?invoke\s+name="([^"]+)"\s*>([\s\S]*?)<\/(?:antml:)?invoke>/g
+const PARAMETER = /<(?:antml:)?parameter\s+name="([^"]+)"\s*>([\s\S]*?)<\/(?:antml:)?parameter>/g
+
+// Extracts Claude's native XML tool calls: invoke blocks, with or without a
+// function_calls wrapper or an antml: prefix. The XML carries no call id, so
+// one is generated.
+function extractInvokeCalls(raw: string, schemas?: ToolSchemas): ToolCall[] {
+  return [...raw.matchAll(INVOKE)].map((invoke) => {
+    const properties = schemas?.[invoke[1]]?.properties
+    const input = Object.fromEntries(
+      [...invoke[2].matchAll(PARAMETER)].map((parameter) => {
+        const property = properties?.[parameter[1]]
+        return [parameter[1], typeParameter(parameter[2], typeof property === "object" ? property : undefined)]
+      }),
+    )
+    return { name: invoke[1], id: `invoke_${crypto.randomUUID().slice(0, 8)}`, input: JSON.stringify(input) }
+  })
+}
+
+// XML parameters arrive as text. Claude's convention is that string values are
+// literal and everything else is JSON, so the schema decides: a string-typed
+// property keeps the raw text (file content of "42" or "true" stays a string),
+// anything else is decoded when it parses. Without a schema, only values that
+// look like a JSON object, array or literal are decoded.
+function typeParameter(value: string, schema: JSONSchema7 | undefined): unknown {
+  const type = schema?.type
+  if (type === "string" || (Array.isArray(type) && type.includes("string"))) return value
+  if (!schema && !/^\s*(?:[{[]|(?:true|false|null|-?\d+(?:\.\d+)?)\s*$)/.test(value)) return value
+  try {
+    return JSON.parse(value)
+  } catch {
+    return value
+  }
 }
 
 // Extracts a balanced JSON object starting at position `start` in `text`.

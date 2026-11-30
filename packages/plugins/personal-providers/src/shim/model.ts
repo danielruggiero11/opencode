@@ -9,7 +9,7 @@ import {
 } from "@ai-sdk/provider"
 import { countTokens } from "./tokenizer"
 import { buildPrompt } from "./prompt"
-import { parseResponse } from "./parse"
+import { parseResponse, type ToolSchemas } from "./parse"
 import { deTemplateBraces, stripZeroWidth } from "./braces"
 
 // A transport performs the actual network call for a backend. It receives the
@@ -95,7 +95,7 @@ export class ShimLanguageModel implements LanguageModelV3 {
       modelId: this.modelId,
       signal: options.abortSignal,
     })
-    const parsed = parseResponse(this.decode(text)!, this.decode(thinking))
+    const parsed = parseResponse(this.decode(text)!, this.decode(thinking), toolSchemas(options))
 
     // Estimate token usage since these backends do not return counts
     const inputTokens = countTokens(prompt)
@@ -152,7 +152,7 @@ export class ShimLanguageModel implements LanguageModelV3 {
       modelId: this.modelId,
       signal: options.abortSignal,
     })
-    const parsed = parseResponse(this.decode(text)!, this.decode(thinking))
+    const parsed = parseResponse(this.decode(text)!, this.decode(thinking), toolSchemas(options))
     const warnings: SharedV3Warning[] = []
     const providerMetadata = this.metadata()
 
@@ -219,4 +219,11 @@ export class ShimLanguageModel implements LanguageModelV3 {
       response: { headers: {} },
     }
   }
+}
+
+// Input schemas by tool name, so XML invoke parameters are typed correctly.
+function toolSchemas(options: LanguageModelV3CallOptions): ToolSchemas {
+  return Object.fromEntries(
+    (options.tools ?? []).flatMap((t) => (t.type === "function" ? [[t.name, t.inputSchema] as const] : [])),
+  )
 }
