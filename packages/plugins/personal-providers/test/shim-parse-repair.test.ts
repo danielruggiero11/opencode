@@ -209,4 +209,98 @@ describe("shim XML invoke fallback", () => {
   test("prose without invoke blocks stays text", () => {
     expect(parseResponse("The model used the invoke tag format here.").type).toBe("text")
   })
+
+  test("an invoke block quoted in a code fence stays text", () => {
+    const raw = "The model emitted:\n```\n" + invoke("read", { path: "a.ts" }) + "\n```\nThat is the bug."
+    expect(parseResponse(raw).type).toBe("text")
+  })
+})
+
+const fused = (name: string, params: Record<string, string>) =>
+  `<invoke_${name}>\n` +
+  Object.entries(params)
+    .map(([k, v]) => open("parameter", k) + v + close("parameter"))
+    .join("\n") +
+  `\n</invoke_${name}>`
+
+const SCHEMAS = {
+  grep: { type: "object", properties: { pattern: { type: "string" }, path: { type: "string" } } },
+  read: {
+    type: "object",
+    properties: { path: { type: "string" }, offset: { type: "integer" }, limit: { type: "integer" } },
+  },
+  shell: {
+    type: "object",
+    properties: { command: { type: "string" }, workdir: { type: "string" }, timeout: { type: "integer" } },
+  },
+} as const
+
+describe("shim fused XML invoke fallback", () => {
+  // Observed live on servicenow/claude-opus-5-5 (Logos session).
+  test("fused grep blocks become tool calls", () => {
+    const raw =
+      fused("grep", {
+        pattern: "def get_db|def get_connection|contextmanager|DATABASE",
+        path: "logos/models/database.py",
+      }) +
+      "\n" +
+      fused("grep", { pattern: "DATABASE|DB_PATH", path: "logos/config.py" })
+    const parsed = parseResponse(raw, undefined, SCHEMAS)
+    expect(parsed.type).toBe("tool_calls")
+    if (parsed.type !== "tool_calls") return
+    expect(parsed.calls.map((c) => [c.name, JSON.parse(c.input)])).toEqual([
+      ["grep", { pattern: "def get_db|def get_connection|contextmanager|DATABASE", path: "logos/models/database.py" }],
+      ["grep", { pattern: "DATABASE|DB_PATH", path: "logos/config.py" }],
+    ])
+    expect(parsed.text).toBeUndefined()
+  })
+
+  // Observed live on servicenow/claude-opus-5-5 (Attic session).
+  test("fused read and shell blocks are typed against the schema", () => {
+    const command =
+      "git status --short; git log -3 --format='%h %ad %s' --date=format:'%m-%d %H:%M'; Get-ChildItem handlers -Directory | Select-Object -ExpandProperty Name"
+    const raw =
+      fused("read", {
+        path: "C:\\Users\\drugg\\OneDrive\\Scripts\\Attic\\attic\\curation\\describe.py",
+        offset: "250",
+        limit: "140",
+      }) +
+      "\n" +
+      fused("shell", { command, workdir: "C:\\Users\\drugg\\OneDrive\\Scripts\\Dish", timeout: "60000" })
+    const parsed = parseResponse(raw, undefined, SCHEMAS)
+    expect(parsed.type).toBe("tool_calls")
+    if (parsed.type !== "tool_calls") return
+    expect(parsed.calls.map((c) => [c.name, JSON.parse(c.input)])).toEqual([
+      ["read", { path: "C:\\Users\\drugg\\OneDrive\\Scripts\\Attic\\attic\\curation\\describe.py", offset: 250, limit: 140 }],
+      ["shell", { command, workdir: "C:\\Users\\drugg\\OneDrive\\Scripts\\Dish", timeout: 60000 }],
+    ])
+  })
+
+  test("leading prose is preserved before a fused block", () => {
+    const parsed = parseResponse("Checking the config.\n" + fused("read", { path: "a.ts" }), undefined, SCHEMAS)
+    expect(parsed.type).toBe("tool_calls")
+    if (parsed.type !== "tool_calls") return
+    expect(parsed.text).toBe("Checking the config.")
+  })
+
+  test("a fused block for a tool not offered stays text", () => {
+    expect(parseResponse(fused("deploy", { path: "a.ts" }), undefined, SCHEMAS).type).toBe("text")
+  })
+
+  test("a fused block with a parameter the tool lacks stays text", () => {
+    expect(parseResponse(fused("read", { path: "a.ts", mode: "x" }), undefined, SCHEMAS).type).toBe("text")
+  })
+
+  test("a fused block without tool schemas stays text", () => {
+    expect(parseResponse(fused("read", { path: "a.ts" })).type).toBe("text")
+  })
+
+  test("a fused block that does not start its own line stays text", () => {
+    expect(parseResponse("See " + fused("read", { path: "a.ts" }), undefined, SCHEMAS).type).toBe("text")
+  })
+
+  test("a fused block quoted in a code fence stays text", () => {
+    const raw = "Raw response:\n```\n" + fused("read", { path: "a.ts" }) + "\n```"
+    expect(parseResponse(raw, undefined, SCHEMAS).type).toBe("text")
+  })
 })

@@ -60,6 +60,14 @@ Providers that transport tool calls as plain text (ServiceNow,
   XML has no call id, so one is generated, and parameter values are typed
   against the tool's input schema (string properties stay raw text, others are
   JSON-decoded). The prompt also tells the model not to use XML.
+- The model also emits a fused variant with the tool name in the tag
+  (`invoke_grep` ... `/invoke_grep`, observed live on `servicenow55`). Because
+  it is a malformed guess, it executes only when the block starts its own line,
+  names a tool offered on that request, and uses only that tool's parameter
+  names. Any invoke block inside a ``` fence is treated as a quoted example and
+  stays text. An XML-shaped reply that still matches nothing logs
+  `service=shim XML tool call intended but unrecoverable` instead of ending the
+  turn silently.
 - A valid call with the wrong `type` but a real `name` (observed live:
   `{"type":"subagent","name":"subagent",...}`) is rejected with feedback, not
   dropped. `shim/parse.ts` emits it with `rejected: true` and a non-JSON

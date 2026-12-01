@@ -188,6 +188,11 @@ export function parseResponse(raw: string, thinking?: string, schemas?: ToolSche
     return { type: "tool_calls", calls: invoked, thinking, text: leadingProse(raw) }
   }
 
+  // An XML-shaped call that matched no accepted form used to end the turn as
+  // prose with nothing logged. It still surfaces as text, but leaves a trace.
+  if (repair && /^[ \t]*<(?:antml:)?parameter\s+name="/m.test(raw))
+    log.error(`XML tool call intended but unrecoverable, surfacing as text (${raw.length} chars): ${raw.slice(0, 400)}`)
+
   // Nothing parsed as-is. Only escalate when the model clearly INTENDED a tool
   // call: the marker AND a `name` field, which every real call carries. Prose
   // that merely mentions `{"type":"tool_call"}` while discussing the protocol
@@ -236,7 +241,7 @@ function logRejected(calls: ToolCall[]) {
 // snippet in backticks) used to cut the report off mid-sentence. Only the
 // leading span is captured; text between or after calls is discarded.
 function leadingProse(raw: string): string | undefined {
-  const lineStart = raw.search(/^[ \t]*(?:\{|<(?:antml:)?(?:function_calls|invoke)\b)/m)
+  const lineStart = raw.search(/^[ \t]*(?:\{|<(?:antml:)?(?:function_calls\b|invoke(?:_|\b)))/m)
   const idx = lineStart >= 0 ? lineStart : raw.search(/\{\s*"type"\s*:\s*"/)
   if (idx <= 0) return undefined
   const prose = raw.slice(0, idx).trim()
@@ -274,22 +279,41 @@ function extractEmbeddedToolCalls(raw: string): ToolCall[] {
 }
 
 const INVOKE = /<(?:antml:)?invoke\s+name="([^"]+)"\s*>([\s\S]*?)<\/(?:antml:)?invoke>/g
+// Observed live on servicenow/claude-opus-5-5: the tool name fused into the tag,
+// `<invoke_grep>`...`</invoke_grep>`, with well-formed parameter children.
+const FUSED_INVOKE = /^[ \t]*<invoke_([\w.-]+)>([\s\S]*?)<\/invoke_\1>/gm
 const PARAMETER = /<(?:antml:)?parameter\s+name="([^"]+)"\s*>([\s\S]*?)<\/(?:antml:)?parameter>/g
 
 // Extracts Claude's native XML tool calls: invoke blocks, with or without a
-// function_calls wrapper or an antml: prefix. The XML carries no call id, so
-// one is generated.
+// function_calls wrapper or an antml: prefix, plus the fused `<invoke_NAME>`
+// variant. The XML carries no call id, so one is generated. Blocks inside a
+// code fence are quoted examples, not calls. The fused shape is a malformed
+// guess, so it also has to start its own line, name a tool offered on this
+// request, and use only that tool's parameter names.
 function extractInvokeCalls(raw: string, schemas?: ToolSchemas): ToolCall[] {
-  return [...raw.matchAll(INVOKE)].map((invoke) => {
-    const properties = schemas?.[invoke[1]]?.properties
-    const input = Object.fromEntries(
-      [...invoke[2].matchAll(PARAMETER)].map((parameter) => {
-        const property = properties?.[parameter[1]]
-        return [parameter[1], typeParameter(parameter[2], typeof property === "object" ? property : undefined)]
-      }),
-    )
-    return { name: invoke[1], id: `invoke_${crypto.randomUUID().slice(0, 8)}`, input: JSON.stringify(input) }
-  })
+  const blocks = [
+    ...[...raw.matchAll(INVOKE)].map((m) => ({ index: m.index, name: m[1], body: m[2], fused: false })),
+    ...[...raw.matchAll(FUSED_INVOKE)].map((m) => ({ index: m.index, name: m[1], body: m[2], fused: true })),
+  ]
+  return blocks
+    .filter((block) => !insideFence(raw, block.index))
+    .sort((a, b) => a.index - b.index)
+    .flatMap((block) => {
+      const properties = schemas?.[block.name]?.properties
+      const parameters = [...block.body.matchAll(PARAMETER)]
+      if (block.fused && (!properties || !parameters.every((parameter) => parameter[1] in properties))) return []
+      const input = Object.fromEntries(
+        parameters.map((parameter) => {
+          const property = properties?.[parameter[1]]
+          return [parameter[1], typeParameter(parameter[2], typeof property === "object" ? property : undefined)]
+        }),
+      )
+      return [{ name: block.name, id: `invoke_${crypto.randomUUID().slice(0, 8)}`, input: JSON.stringify(input) }]
+    })
+}
+
+function insideFence(raw: string, index: number) {
+  return (raw.slice(0, index).match(/^[ \t]*```/gm)?.length ?? 0) % 2 === 1
 }
 
 // XML parameters arrive as text. Claude's convention is that string values are
