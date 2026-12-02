@@ -64,6 +64,9 @@ function createTransport(config: ServiceNowConfig): ShimTransport {
   const endpoint = `${instanceURL}/api/now/oneextend/scripted/setup_and_execute`
 
   return async ({ prompt, signal }) => {
+    const requestId = crypto.randomUUID().slice(0, 8)
+    const requestStart = Date.now()
+
     // -------------------------------------------------------------------------
     // Retry strategy:
     //   Attempt 1: Normal request.
@@ -104,12 +107,46 @@ function createTransport(config: ServiceNowConfig): ShimTransport {
       return text
     }
 
-    // Returns the successful text or null if this attempt should be retried.
-    const tryOnce = async (
+    // Wraps each attempt with start/finish timing so slow or hung Controller calls
+    // are visible in personal-providers.log. `mode: "sync"` means headers only arrive
+    // once generation finishes, so headersMs is effectively the generation time.
+    const tryOnce = async (p: string, attempt: number) => {
+      const start = Date.now()
+      log.info("attempt start", { requestId, attempt, promptLength: p.length })
+      return attemptOnce(p, attempt, start).then(
+        (result) => {
+          log.info("attempt finished", {
+            requestId,
+            attempt,
+            outcome: typeof result === "object" ? "success" : result,
+            ms: Date.now() - start,
+            totalMs: Date.now() - requestStart,
+            responseLength: typeof result === "object" ? result.text.length : 0,
+          })
+          return result
+        },
+        (error: unknown) => {
+          log.warn("attempt failed", {
+            requestId,
+            attempt,
+            aborted: signal?.aborted ?? false,
+            ms: Date.now() - start,
+            totalMs: Date.now() - requestStart,
+            error: error instanceof Error ? error.message.slice(0, 300) : String(error),
+          })
+          throw error
+        },
+      )
+    }
+
+    // Returns the successful text or a marker saying why this attempt should be retried.
+    const attemptOnce = async (
       p: string,
       attempt: number,
+      start: number,
     ): Promise<{ text: string; thinking?: string } | "retry" | "empty" | "timeout"> => {
       const res = await execute(buildBody(p))
+      log.info("response headers", { requestId, attempt, status: res.status, headersMs: Date.now() - start })
 
       if (!res.ok) {
         const body = await res.text().catch(() => "")
@@ -224,7 +261,7 @@ function createTransport(config: ServiceNowConfig): ShimTransport {
     // --- Attempt 2 ---
     await new Promise((r) => setTimeout(r, backoffMs(first, 1)))
     const secondPrompt = nextPrompt(first)
-    log.info("retrying", { attempt: 2, reason: first, promptLength: secondPrompt.length })
+    log.info("retrying", { requestId, attempt: 2, reason: first, backoffMs: backoffMs(first, 1), promptLength: secondPrompt.length })
     const second = await tryOnce(secondPrompt, 2)
     if (typeof second === "object") {
       return { ...second, requestBody: buildBody(secondPrompt) }
@@ -233,7 +270,7 @@ function createTransport(config: ServiceNowConfig): ShimTransport {
     // --- Attempt 3 ---
     await new Promise((r) => setTimeout(r, backoffMs(second, 2)))
     const thirdPrompt = nextPrompt(second)
-    log.info("retrying", { attempt: 3, reason: second, promptLength: thirdPrompt.length })
+    log.info("retrying", { requestId, attempt: 3, reason: second, backoffMs: backoffMs(second, 2), promptLength: thirdPrompt.length })
     const third = await tryOnce(thirdPrompt, 3)
     if (typeof third === "object") {
       return { ...third, requestBody: buildBody(thirdPrompt) }
@@ -241,6 +278,8 @@ function createTransport(config: ServiceNowConfig): ShimTransport {
 
     // --- All attempts exhausted — hard error (no compaction; retrying is all we can do) ---
     log.error("all retry attempts exhausted", {
+      requestId,
+      totalMs: Date.now() - requestStart,
       totalAttempts: TOTAL_ATTEMPTS,
       promptLength: prompt.length,
       lastResult: third,

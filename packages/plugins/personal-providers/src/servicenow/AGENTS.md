@@ -117,3 +117,13 @@ exhaust the ladder.
 
 If all three attempts fail, the thrown error message branches on the last failure so a
 timeout is not misreported as an output-size problem.
+
+## Request timing logs
+
+Every transport call gets a short `requestId`, and each attempt writes timing lines to
+`personal-providers.log` (`service=servicenow`): `attempt start`, `response headers`
+(`headersMs` is effectively generation time, since `mode: "sync"` holds headers until
+the model finishes), and `attempt finished` or `attempt failed` (with `aborted` when the
+user stopped the step). `retrying` and `all retry attempts exhausted` carry the same
+`requestId`. If a session stalls with no `attempt start` line, the delay is upstream of
+the transport, not in the Controller.
