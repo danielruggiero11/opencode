@@ -91,7 +91,36 @@ function trySingleToolCall(s: string): ToolCall | null {
 // `repair` is internal: stage 1 below re-enters this function with the repaired
 // text and must NOT re-run the ladder, or an unrecoverable payload logs once per
 // level of recursion and reports the same failure several times.
-export function parseResponse(raw: string, thinking?: string, schemas?: ToolSchemas, repair = true): ParsedResponse {
+export function parseResponse(raw: string, thinking?: string, schemas?: ToolSchemas): ParsedResponse {
+  const parsed = parseRaw(raw, thinking, schemas, true)
+  return parsed.type === "tool_calls" ? { ...parsed, calls: uniqueIds(parsed.calls) } : parsed
+}
+
+// Core dies on a repeated tool id within one step (`Duplicate tool input
+// start`), and the model reuses its short ids (observed live: `g1, g2, g1`). A
+// repeat gets a `_N` suffix that collides with no other id in the reply.
+function uniqueIds(calls: readonly ToolCall[]) {
+  const taken = new Set(calls.map((call) => call.id))
+  const seen = new Set<string>()
+  const result = calls.map((call) => {
+    if (!seen.has(call.id)) {
+      seen.add(call.id)
+      return call
+    }
+    let n = 2
+    while (taken.has(`${call.id}_${n}`)) n++
+    const id = `${call.id}_${n}`
+    taken.add(id)
+    seen.add(id)
+    return { ...call, id }
+  })
+  const renamed = result.filter((call, i) => call.id !== calls[i].id)
+  if (renamed.length > 0)
+    log.error(`renamed ${renamed.length} duplicate tool call id(s): ${renamed.map((c) => `${c.name}=${c.id}`).join(", ")}`)
+  return result
+}
+
+function parseRaw(raw: string, thinking: string | undefined, schemas: ToolSchemas | undefined, repair: boolean): ParsedResponse {
   // Defensive: ensure raw is always a string even if upstream typing is bypassed
   if (typeof raw !== "string") {
     raw = raw != null ? JSON.stringify(raw) : ""
@@ -213,7 +242,7 @@ export function parseResponse(raw: string, thinking?: string, schemas?: ToolSche
   // here falls through to stage 2 instead of re-running the whole ladder.
   const repaired = repairJsonLines(raw)
   if (repaired !== raw) {
-    const afterRepair = parseResponse(repaired, thinking, schemas, false)
+    const afterRepair = parseRaw(repaired, thinking, schemas, false)
     if (afterRepair.type === "tool_calls") {
       log.error(`recovered ${afterRepair.calls.length} tool call(s) via backslash repair: ${afterRepair.calls.map((c) => c.name).join(", ")}`)
       return afterRepair

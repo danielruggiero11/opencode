@@ -68,6 +68,10 @@ Providers that transport tool calls as plain text (ServiceNow,
   stays text. An XML-shaped reply that still matches nothing logs
   `service=shim XML tool call intended but unrecoverable` instead of ending the
   turn silently.
+- Core fails a step that starts the same tool id twice (`Duplicate tool input
+  start`), and the model sometimes reuses its short ids in one reply (observed
+  live: `g1, g2, g1`). `parseResponse` gives a repeat a unique `_N` suffix and
+  logs `service=shim renamed ... duplicate tool call id(s)`.
 - A valid call with the wrong `type` but a real `name` (observed live:
   `{"type":"subagent","name":"subagent",...}`) is rejected with feedback, not
   dropped. `shim/parse.ts` emits it with `rejected: true` and a non-JSON
