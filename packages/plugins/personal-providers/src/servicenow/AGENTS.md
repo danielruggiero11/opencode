@@ -46,6 +46,34 @@ like client bugs:
 - `../shim/model.ts` emits that leading prose as a text part before tool-call parts in
   both `doGenerate` and `doStream`.
 
+## "My tools aren't working" (Dec 2-3 2026)
+
+Symptom: the model asks the user "Tools not responding" even though every tool works.
+Cause: the model wrote its calls in Claude's native XML format, which expects each result
+right after the call. Nothing comes back mid-reply here, so it kept writing past its calls,
+saw no results, and concluded the tools were broken, all in ONE reply (one held 154 calls
+and three such questions). The calls then ran afterwards, against results it never saw.
+
+Two fixes were built:
+
+1. **Prompt rule (ON).** `../shim/prompt.ts` now says there is no streaming or
+   mid-response execution, results arrive in the next message, so stop writing after the
+   calls and never conclude tools are broken.
+2. **Runaway XML trim (BUILT BUT OFF).** `firstInvokeGroup` in `../shim/parse.ts` keeps
+   only the first group of XML calls and drops everything after it. It is off to test
+   whether the prompt rule alone is enough. Turn it on with `SHIM_TRIM_RUNAWAY_XML=1` in
+   the environment that runs opencode.
+
+While the trim is off, every reply it would have cut still logs, in
+`personal-providers.log`:
+
+```
+ERROR service=shim would trim (SHIM_TRIM_RUNAWAY_XML off) runaway XML reply: first group has N of M call(s)
+```
+
+If those lines keep appearing, or the symptom returns, the prompt rule was not enough:
+set `SHIM_TRIM_RUNAWAY_XML=1`. When on, the line reads `trimmed runaway XML reply`.
+
 `../shim/` is shared with the `cdp` and `cdp-web` providers, so changes there affect them too.
 The unrelated `../cdp/model.ts` contains a stale copy of an older tool-use block; it is
 not on this path and is intentionally divergent.
@@ -93,8 +121,26 @@ depend on why the previous attempt failed:
 
 | previous failure | prompt | backoff |
 | --- | --- | --- |
-| `timeout` | unchanged | 5 s, then 10 s |
+| `timeout` (incl. hung request) | unchanged | 5 s, then 10 s |
 | `retry` / `empty` | + constrained suffix | 3 s |
+
+### Hung requests (`requestTimeoutMs`, OFF by default)
+
+Some requests hang: no reply ever comes. By default core's 300 s `headerTimeout`
+(`DEFAULT_TIMEOUT_MS` in `packages/core/src/provider.ts`) catches them and core's own
+retry resends; in the Dec 2 2026 log all 9 such hangs recovered that way.
+
+`requestTimeoutMs` (provider or model option in `opencode.jsonc`) is an optional
+provider-side cutoff. When set, an attempt with no response headers in time logs `no
+response within request timeout, treating as hung` and is retried as a `timeout`. A user
+abort is never retried.
+
+Do NOT set it low. A 2-minute default was tried and reverted: across 963 successful
+replies (Dec 2-3 2026) the median was 10 s but 15 took over 2 min and the longest 4m43s.
+A hung request and a slow real one look identical until they finish (`mode: "sync"`
+sends nothing early), so any cutoff under ~5 min kills real answers. Note the longest
+real reply is already close to core's 300 s; if real replies start hitting it, raise
+`headerTimeout`, accepting that hangs then stall longer.
 
 The constrained suffix ("limit your output tokens and give me just the next action")
 targets output-size failures. It is the wrong remedy for a timeout — the request was

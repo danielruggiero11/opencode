@@ -39,6 +39,12 @@ export interface ServiceNowConfig {
   // resent prompt. Yokohama-era instances need it; current instances do not and
   // are better served by a verbatim resend. Defaults to true.
   readonly constrainRetryPrompt: boolean
+  // Optional: how long one attempt may wait for the Controller before it is treated
+  // as hung and resent through the retry ladder. Unset by default, so core's 300 s
+  // headerTimeout applies. Real replies reach 4m43s (log, Dec 2-3 2026), and a hung
+  // request looks identical to a slow one until then, so a short default kills
+  // real answers.
+  readonly requestTimeoutMs?: number
   readonly fetch?: typeof globalThis.fetch
 }
 
@@ -58,7 +64,7 @@ function isTimeout(message: string) {
 // Everything else (prompt serialization, tool-call parsing, streaming) is
 // handled by the shared shim base class.
 function createTransport(config: ServiceNowConfig): ShimTransport {
-  const { instanceURL, username, password, capabilityId, constrainRetryPrompt } = config
+  const { instanceURL, username, password, capabilityId, constrainRetryPrompt, requestTimeoutMs } = config
   const fetchFn = config.fetch ?? globalThis.fetch
   const credentials = Buffer.from(`${username}:${password}`).toString("base64")
   const endpoint = `${instanceURL}/api/now/oneextend/scripted/setup_and_execute`
@@ -76,7 +82,12 @@ function createTransport(config: ServiceNowConfig): ShimTransport {
     // -------------------------------------------------------------------------
     const TOTAL_ATTEMPTS = 3
 
-    const execute = async (body: string): Promise<Response> => {
+    // When requestTimeoutMs is set, resolves "hung" if the Controller sends no headers
+    // in time. The timer is cleared once headers arrive, so reading the body is never
+    // cut off. A user abort still rejects, so a stopped step is not retried.
+    const execute = async (body: string): Promise<Response | "hung"> => {
+      const hung = new AbortController()
+      const timer = requestTimeoutMs === undefined ? undefined : setTimeout(() => hung.abort(), requestTimeoutMs)
       return fetchFn(endpoint, {
         method: "POST",
         headers: {
@@ -84,8 +95,13 @@ function createTransport(config: ServiceNowConfig): ShimTransport {
           "Content-Type": "application/json",
         },
         body,
-        signal,
+        signal: signal ? AbortSignal.any([signal, hung.signal]) : hung.signal,
       })
+        .catch((error: unknown) => {
+          if (hung.signal.aborted && !signal?.aborted) return "hung" as const
+          throw error
+        })
+        .finally(() => clearTimeout(timer))
     }
 
     const buildBody = (p: string) =>
@@ -146,6 +162,10 @@ function createTransport(config: ServiceNowConfig): ShimTransport {
       start: number,
     ): Promise<{ text: string; thinking?: string } | "retry" | "empty" | "timeout"> => {
       const res = await execute(buildBody(p))
+      if (res === "hung") {
+        log.warn("no response within request timeout, treating as hung", { requestId, attempt, requestTimeoutMs })
+        return "timeout"
+      }
       log.info("response headers", { requestId, attempt, status: res.status, headersMs: Date.now() - start })
 
       if (!res.ok) {
@@ -301,6 +321,7 @@ export function createServiceNow(
     password?: unknown
     capabilityId?: unknown
     constrainRetryPrompt?: unknown
+    requestTimeoutMs?: unknown
     fetch?: unknown
   },
 ) {
@@ -316,6 +337,7 @@ export function createServiceNow(
     // Opt-out, per instance: only an explicit `false` disables the suffix, so
     // instances that omit the field keep the legacy constrained-retry behavior.
     constrainRetryPrompt: opts.constrainRetryPrompt !== false,
+    requestTimeoutMs: timeoutMs(opts.requestTimeoutMs),
     fetch: typeof opts.fetch === "function" ? (opts.fetch as typeof globalThis.fetch) : undefined,
   }
 
@@ -329,7 +351,8 @@ export function createServiceNow(
       options?.constrainRetryPrompt !== undefined
         ? options.constrainRetryPrompt !== false
         : baseConfig.constrainRetryPrompt
-    const transport = createTransport({ ...baseConfig, capabilityId, constrainRetryPrompt })
+    const requestTimeoutMs = timeoutMs(options?.requestTimeoutMs) ?? baseConfig.requestTimeoutMs
+    const transport = createTransport({ ...baseConfig, capabilityId, constrainRetryPrompt, requestTimeoutMs })
     return new ShimLanguageModel(modelId, {
       provider: "servicenow",
       transport,
@@ -346,4 +369,8 @@ export function createServiceNow(
       return modelFor(modelId, options)
     },
   }
+}
+
+function timeoutMs(value: unknown) {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined
 }

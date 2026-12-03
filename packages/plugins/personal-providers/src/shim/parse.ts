@@ -184,8 +184,15 @@ export function parseResponse(raw: string, thinking?: string, schemas?: ToolSche
   // execute instead of surfacing as prose.
   const invoked = extractInvokeCalls(raw, schemas)
   if (invoked.length > 0) {
-    log.error(`recovered ${invoked.length} XML invoke tool call(s): ${invoked.map((c) => c.name).join(", ")}`)
-    return { type: "tool_calls", calls: invoked, thinking, text: leadingProse(raw) }
+    const group = firstInvokeGroup(raw, invoked)
+    const trim = process.env["SHIM_TRIM_RUNAWAY_XML"] === "1"
+    if (group.length < invoked.length)
+      log.error(
+        `${trim ? "trimmed" : "would trim (SHIM_TRIM_RUNAWAY_XML off)"} runaway XML reply: first group has ${group.length} of ${invoked.length} call(s)`,
+      )
+    const calls = (trim ? group : invoked).map((block) => block.call)
+    log.error(`recovered ${calls.length} XML invoke tool call(s): ${calls.map((c) => c.name).join(", ")}`)
+    return { type: "tool_calls", calls, thinking, text: leadingProse(raw) }
   }
 
   // An XML-shaped call that matched no accepted form used to end the turn as
@@ -290,10 +297,24 @@ const PARAMETER = /<(?:antml:)?parameter\s+name="([^"]+)"\s*>([\s\S]*?)<\/(?:ant
 // code fence are quoted examples, not calls. The fused shape is a malformed
 // guess, so it also has to start its own line, name a tool offered on this
 // request, and use only that tool's parameter names.
-function extractInvokeCalls(raw: string, schemas?: ToolSchemas): ToolCall[] {
+type InvokeBlock = { readonly call: ToolCall; readonly start: number; readonly end: number }
+
+function extractInvokeCalls(raw: string, schemas?: ToolSchemas): InvokeBlock[] {
   const blocks = [
-    ...[...raw.matchAll(INVOKE)].map((m) => ({ index: m.index, name: m[1], body: m[2], fused: false })),
-    ...[...raw.matchAll(FUSED_INVOKE)].map((m) => ({ index: m.index, name: m[1], body: m[2], fused: true })),
+    ...[...raw.matchAll(INVOKE)].map((m) => ({
+      index: m.index,
+      end: m.index + m[0].length,
+      name: m[1],
+      body: m[2],
+      fused: false,
+    })),
+    ...[...raw.matchAll(FUSED_INVOKE)].map((m) => ({
+      index: m.index,
+      end: m.index + m[0].length,
+      name: m[1],
+      body: m[2],
+      fused: true,
+    })),
   ]
   return blocks
     .filter((block) => !insideFence(raw, block.index))
@@ -308,8 +329,42 @@ function extractInvokeCalls(raw: string, schemas?: ToolSchemas): ToolCall[] {
           return [parameter[1], typeParameter(parameter[2], typeof property === "object" ? property : undefined)]
         }),
       )
-      return [{ name: block.name, id: `invoke_${crypto.randomUUID().slice(0, 8)}`, input: JSON.stringify(input) }]
+      return [
+        {
+          call: { name: block.name, id: `invoke_${crypto.randomUUID().slice(0, 8)}`, input: JSON.stringify(input) },
+          start: block.index,
+          end: block.end,
+        },
+      ]
     })
+}
+
+// RUNAWAY XML TRIM — BUILT BUT OFF BY DEFAULT (enable with SHIM_TRIM_RUNAWAY_XML=1).
+//
+// Observed Dec 2-3 2026 on servicenow/claude-opus-5-5: in native XML format the
+// model expects each result to appear right after its call, so in this
+// text-only setup it keeps writing past the call, sees no result, and in the
+// SAME reply concludes "my tools aren't working" (one reply held 154 calls and
+// three such questions). All of it ran afterwards, planned against results the
+// model never saw.
+//
+// This keeps only the first contiguous group of invoke blocks (anything other
+// than whitespace or function_calls wrapper tags between two blocks ends the
+// group) so the model gets real results next step. It is off while we test
+// whether the "no mid-response execution" rule in prompt.ts is enough; while
+// off, parseResponse still logs "would trim ... runaway XML reply" each time it
+// would have cut. If those lines keep appearing, turn this on.
+export function firstInvokeGroup<Block extends { readonly start: number; readonly end: number }>(
+  raw: string,
+  blocks: readonly Block[],
+): Block[] {
+  const gap = (from: number, to: number) =>
+    raw
+      .slice(from, to)
+      .replace(/<\/?(?:antml:)?function_calls>/g, "")
+      .trim()
+  const stop = blocks.findIndex((block, i) => i > 0 && gap(blocks[i - 1].end, block.start) !== "")
+  return stop < 0 ? [...blocks] : blocks.slice(0, stop)
 }
 
 function insideFence(raw: string, index: number) {

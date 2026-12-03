@@ -10,7 +10,7 @@
 // tool call came back — a repair that returns a call with a corrupted path or a
 // mangled code body is worse than returning prose, because it would apply a
 // silently wrong edit to the user's file.
-import { describe, expect, test } from "bun:test"
+import { afterEach, describe, expect, test } from "bun:test"
 import { parseResponse } from "../src/shim/parse"
 
 // Parse and return the first tool call's decoded input, or null when the
@@ -213,6 +213,48 @@ describe("shim XML invoke fallback", () => {
   test("an invoke block quoted in a code fence stays text", () => {
     const raw = "The model emitted:\n```\n" + invoke("read", { path: "a.ts" }) + "\n```\nThat is the bug."
     expect(parseResponse(raw).type).toBe("text")
+  })
+})
+
+// Shape observed live on servicenow/claude-opus-5-5 (Dec 2-3 2026): a first batch
+// of calls, then prose reacting to results that never arrived, then more calls.
+const runaway =
+  "Checking both files.\n<function_calls>\n" +
+  invoke("read", { path: "a.ts" }) +
+  "\n" +
+  invoke("read", { path: "b.ts" }) +
+  "\n</function_calls>\nThose came back empty, trying grep.\n" +
+  invoke("grep", { pattern: "x" }) +
+  "\nMy tools aren't working.\n" +
+  invoke("question", { questions: "[]" })
+
+describe("shim runaway XML trim", () => {
+  afterEach(() => {
+    delete process.env["SHIM_TRIM_RUNAWAY_XML"]
+  })
+
+  test("is off by default and runs every call", () => {
+    const parsed = parseResponse(runaway)
+    expect(parsed.type).toBe("tool_calls")
+    if (parsed.type !== "tool_calls") return
+    expect(parsed.calls.map((c) => c.name)).toEqual(["read", "read", "grep", "question"])
+  })
+
+  test("when enabled keeps only the first group of calls", () => {
+    process.env["SHIM_TRIM_RUNAWAY_XML"] = "1"
+    const parsed = parseResponse(runaway)
+    expect(parsed.type).toBe("tool_calls")
+    if (parsed.type !== "tool_calls") return
+    expect(parsed.calls.map((c) => JSON.parse(c.input).path)).toEqual(["a.ts", "b.ts"])
+    expect(parsed.text).toBe("Checking both files.")
+  })
+
+  test("when enabled leaves an uninterrupted batch intact", () => {
+    process.env["SHIM_TRIM_RUNAWAY_XML"] = "1"
+    const parsed = parseResponse(invoke("read", { path: "a.ts" }) + "\n\n" + invoke("grep", { pattern: "x" }))
+    expect(parsed.type).toBe("tool_calls")
+    if (parsed.type !== "tool_calls") return
+    expect(parsed.calls.map((c) => c.name)).toEqual(["read", "grep"])
   })
 })
 
