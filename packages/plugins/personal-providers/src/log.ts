@@ -26,6 +26,28 @@ function write(level: string, service: string, args: unknown[]) {
   if (process.env.PERSONAL_PROVIDERS_LOG_PRINT === "1") process.stderr.write(line)
 }
 
+// Raw model replies saved for diagnosis, beside the log. Only the newest
+// RAW_KEEP files are kept. Skipped under `bun test` so test fixtures do not
+// mix with real replies.
+const rawDir = path.join(Global.Path.log, "shim-raw")
+const RAW_KEEP = 100
+
+export function capture(name: string, text: string) {
+  if (process.env.NODE_ENV === "test") return undefined
+  const target = path.join(rawDir, `${new Date().toISOString().replace(/[:.]/g, "-")}-${name}.txt`)
+  try {
+    fs.mkdirSync(rawDir, { recursive: true })
+    fs.writeFileSync(target, text)
+    fs.readdirSync(rawDir)
+      .sort()
+      .slice(0, -RAW_KEEP)
+      .forEach((old) => fs.rmSync(path.join(rawDir, old), { force: true }))
+    return target
+  } catch {
+    return undefined
+  }
+}
+
 export function create(input: { service: string }) {
   return {
     debug: (...args: unknown[]) => write("DEBUG", input.service, args),

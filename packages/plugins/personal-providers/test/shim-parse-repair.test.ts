@@ -249,8 +249,31 @@ describe("shim runaway XML trim", () => {
     expect(parsed.text).toBe("Checking both files.")
   })
 
-  test("when enabled leaves an uninterrupted batch intact", () => {
+  // Shape observed Dec 4 2026: batch after batch with no prose in between.
+  test("when enabled cuts at a closing function_calls tag even with no prose", () => {
     process.env["SHIM_TRIM_RUNAWAY_XML"] = "1"
+    const raw =
+      "<function_calls>\n" +
+      invoke("read", { path: "a.ts" }) +
+      "\n</function_calls>\n<function_calls>\n" +
+      invoke("grep", { pattern: "x" }) +
+      "\n</function_calls>"
+    const parsed = parseResponse(raw)
+    expect(parsed.type).toBe("tool_calls")
+    if (parsed.type !== "tool_calls") return
+    expect(parsed.calls.map((c) => c.name)).toEqual(["read"])
+  })
+
+  test("leaves one wrapped batch intact", () => {
+    const parsed = parseResponse(
+      "<function_calls>\n" + invoke("read", { path: "a.ts" }) + "\n" + invoke("grep", { pattern: "x" }) + "\n</function_calls>",
+    )
+    expect(parsed.type).toBe("tool_calls")
+    if (parsed.type !== "tool_calls") return
+    expect(parsed.calls.map((c) => c.name)).toEqual(["read", "grep"])
+  })
+
+  test("leaves an uninterrupted batch intact", () => {
     const parsed = parseResponse(invoke("read", { path: "a.ts" }) + "\n\n" + invoke("grep", { pattern: "x" }))
     expect(parsed.type).toBe("tool_calls")
     if (parsed.type !== "tool_calls") return

@@ -220,7 +220,12 @@ function parseRaw(raw: string, thinking: string | undefined, schemas: ToolSchema
         `${trim ? "trimmed" : "would trim (SHIM_TRIM_RUNAWAY_XML off)"} runaway XML reply: first group has ${group.length} of ${invoked.length} call(s)`,
       )
     const calls = (trim ? group : invoked).map((block) => block.call)
-    log.error(`recovered ${calls.length} XML invoke tool call(s): ${calls.map((c) => c.name).join(", ")}`)
+    // Saves the unsplit reply so batch boundaries can be inspected later; the
+    // session DB only keeps the calls after they are split apart.
+    const saved = Log.capture(`xml-${invoked.length}-calls`, raw)
+    log.error(
+      `recovered ${calls.length} XML invoke tool call(s): ${calls.map((c) => c.name).join(", ")}${saved ? ` (raw: ${saved})` : ""}`,
+    )
     return { type: "tool_calls", calls, thinking, text: leadingProse(raw) }
   }
 
@@ -377,22 +382,27 @@ function extractInvokeCalls(raw: string, schemas?: ToolSchemas): InvokeBlock[] {
 // three such questions). All of it ran afterwards, planned against results the
 // model never saw.
 //
-// This keeps only the first contiguous group of invoke blocks (anything other
-// than whitespace or function_calls wrapper tags between two blocks ends the
-// group) so the model gets real results next step. It is off while we test
-// whether the "no mid-response execution" rule in prompt.ts is enough; while
-// off, parseResponse still logs "would trim ... runaway XML reply" each time it
-// would have cut. If those lines keep appearing, turn this on.
+// This keeps only the first contiguous group of invoke blocks so the model gets
+// real results next step. A group ends at a closing function_calls tag (the
+// model's own "now wait for results" marker) or at any prose between two
+// blocks. The closing tag matters: on Dec 4 2026 a 104-call reply had no prose
+// at all, just batch after batch, yet asked "Tools not responding" at call #70. It is OFF: the
+// prompt rule alone did not stop the symptom, but in that 104-call reply the
+// first batch may have been only a handful of calls, so trimming could throw
+// away most of the model's useful work. Kept off until we can see raw replies
+// and decide where a cut belongs. While off it logs "would trim ... first group
+// has N of M" so the cost of turning it on is visible.
 export function firstInvokeGroup<Block extends { readonly start: number; readonly end: number }>(
   raw: string,
   blocks: readonly Block[],
 ): Block[] {
-  const gap = (from: number, to: number) =>
-    raw
-      .slice(from, to)
-      .replace(/<\/?(?:antml:)?function_calls>/g, "")
-      .trim()
-  const stop = blocks.findIndex((block, i) => i > 0 && gap(blocks[i - 1].end, block.start) !== "")
+  const breaks = (from: number, to: number) => {
+    const between = raw.slice(from, to)
+    return (
+      /<\/(?:antml:)?function_calls>/.test(between) || between.replace(/<(?:antml:)?function_calls>/g, "").trim() !== ""
+    )
+  }
+  const stop = blocks.findIndex((block, i) => i > 0 && breaks(blocks[i - 1].end, block.start))
   return stop < 0 ? [...blocks] : blocks.slice(0, stop)
 }
 

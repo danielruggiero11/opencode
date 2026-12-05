@@ -60,19 +60,34 @@ Two fixes were built:
    mid-response execution, results arrive in the next message, so stop writing after the
    calls and never conclude tools are broken.
 2. **Runaway XML trim (BUILT BUT OFF).** `firstInvokeGroup` in `../shim/parse.ts` keeps
-   only the first group of XML calls and drops everything after it. It is off to test
-   whether the prompt rule alone is enough. Turn it on with `SHIM_TRIM_RUNAWAY_XML=1` in
-   the environment that runs opencode.
+   only the first group of XML calls and drops everything after it. The prompt rule
+   alone did NOT stop the symptom (still seen Dec 4 2026), but the trim stays off: the
+   first batch of a 104-call reply may be only a few calls, so cutting could discard
+   most of the model's useful work. Under investigation; raw reply text is not stored
+   anywhere yet, which is what's needed to decide where a cut belongs. Turn it on with
+   `SHIM_TRIM_RUNAWAY_XML=1` in the environment that runs opencode.
 
-While the trim is off, every reply it would have cut still logs, in
-`personal-providers.log`:
+While off, each reply it would cut logs, in `personal-providers.log`:
 
 ```
 ERROR service=shim would trim (SHIM_TRIM_RUNAWAY_XML off) runaway XML reply: first group has N of M call(s)
 ```
 
-If those lines keep appearing, or the symptom returns, the prompt rule was not enough:
-set `SHIM_TRIM_RUNAWAY_XML=1`. When on, the line reads `trimmed runaway XML reply`.
+A group ends at a closing `</function_calls>` tag or at any prose between two calls. The
+first version only cut on prose and missed the worst case: on Dec 4 2026 a 104-call reply
+had no prose at all, just batch after batch, and asked "Tools not responding" at call #70.
+
+With `SHIM_TRIM_RUNAWAY_XML=1` the line reads `trimmed runaway XML reply` and only the
+first group runs. The session DB stores calls already split into parts, not the raw
+reply, so it cannot show where batches or `</function_calls>` tags were.
+
+**Raw reply capture (ON, logging only).** Every reply that contains XML calls is saved
+unsplit to `<log dir>/shim-raw/<timestamp>-xml-<N>-calls.txt` (beside
+`personal-providers.log`), and its `recovered N XML invoke tool call(s)` line ends with
+`(raw: <path>)`. Only the newest 100 files are kept; nothing is saved under `bun test`.
+Use these to count batches and find where the model first says tools are broken, before
+deciding whether and where a trim should cut. Remove `Log.capture` from `../shim/parse.ts`
+once the investigation is done.
 
 `../shim/` is shared with the `cdp` and `cdp-web` providers, so changes there affect them too.
 The unrelated `../cdp/model.ts` contains a stale copy of an older tool-use block; it is
