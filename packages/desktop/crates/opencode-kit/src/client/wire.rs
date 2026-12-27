@@ -13,7 +13,7 @@ pub use stream_events::{
     StreamPartLifecycle, StreamStep, StreamUsageUpdated, ToolEventKind,
 };
 use super::Prompt;
-use crate::model::{self, Delivery, EnvSecretScope, Message, ModelRef, Pending, SessionInfo};
+use crate::model::{self, Delivery, Message, ModelRef, Pending, SessionInfo};
 use crate::wire_error::WireError;
 
 /// Outcome of `GET /api/experimental/flag` (`packages/client/src/solid/data.ts:244-252`).
@@ -43,8 +43,6 @@ pub enum Incoming {
     InterruptAcknowledged { session: String, attempt: u32, interrupted: bool },
     WorktreeCreated { project: String },
     RequestReplied(String),
-    /// Outcome of saving an environment secret and replying to its `env-secret` form.
-    SecretFormSettled { form: String, name: String, error: Option<WireError> },
     PromptAccepted { session: String, id: String },
     /// Every direct subagent session of `parent` (the reply to `Request::Children`).
     Children { parent: String, sessions: Vec<SessionInfo> },
@@ -111,8 +109,8 @@ pub enum Incoming {
     Active { ids: Vec<String>, epoch: u64 },
     /// `Request::Active` failed; the app keeps its unsettled-turn fallback and retries with backoff.
     ActiveFailed(WireError),
-    /// The server's project list (`/api/project`).
-    Projects(Vec<model::Project>),
+    /// The server's project list (`/api/project`), carrying the request's dispatch generation.
+    Projects { projects: Vec<model::Project>, epoch: u64 },
     /// The folder the server was started in, its default location (the reply to
     /// `Request::DefaultDirectory`, carrying its request sequence number).
     DefaultDirectory(u64, String),
@@ -230,8 +228,8 @@ pub enum TicketKind {
 pub enum Request {
     Session(String),
     Sessions { epoch: u64 },
-    /// The server's project list (`/api/project`).
-    Projects,
+    /// The server's project list (`/api/project`), stamped with a monotonic generation.
+    Projects { epoch: u64 },
     /// The server's default location (`GET /api/location` with no directory), replied as
     /// `Incoming::DefaultDirectory` with the same sequence number (empty string on failure).
     DefaultDirectory(u64),
@@ -268,18 +266,6 @@ pub enum Write {
     Permission { session: String, request: String, decision: String },
     Form { session: String, form: String, answer: Value, directory: Option<String> },
     CancelForm { session: String, form: String, directory: Option<String> },
-    /// Stores a write-only environment secret via `PUT /api/experimental/secret` and replies
-    /// `{ status: "saved", scope }` to the waiting `env-secret` form without ever putting the
-    /// secret value in the form reply or any event.
-    SaveSecretForm {
-        name: String,
-        value: String,
-        scope: EnvSecretScope,
-        project_id: Option<String>,
-        session: String,
-        form: String,
-        directory: Option<String>,
-    },
     /// Stop: interrupts the session's run, which goes on with the steers waiting
     /// (`Server::stop`). `Incoming::InterruptAcknowledged` follows.
     Interrupt(String),
@@ -375,8 +361,7 @@ impl Write {
             | Self::Background { session, .. }
             | Self::Permission { session, .. }
             | Self::Form { session, .. }
-            | Self::CancelForm { session, .. }
-            | Self::SaveSecretForm { session, .. } => WriteLane::Control(session.clone()),
+            | Self::CancelForm { session, .. } => WriteLane::Control(session.clone()),
             Self::Tracked { write, .. } => write.lane(),
             #[cfg(not(target_arch = "wasm32"))]
             Self::Gated { write, .. } => write.lane(),
@@ -388,7 +373,6 @@ impl Write {
         match self {
             Self::Prompt { session, .. } | Self::Permission { session, .. }
             | Self::Form { session, .. } | Self::CancelForm { session, .. }
-            | Self::SaveSecretForm { session, .. }
             | Self::Send { session, .. }
             | Self::StartAs { session, .. } | Self::Cancel { session, .. }
             | Self::Deliver { session, .. } | Self::Shell { session, .. }

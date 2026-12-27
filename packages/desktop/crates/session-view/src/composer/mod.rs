@@ -4,6 +4,7 @@
 
 pub mod attachments;
 mod field_menu;
+mod pills;
 mod view;
 pub use opencode_runtime::composer_mode as mode;
 pub use opencode_ui::prompt_history as history;
@@ -128,6 +129,7 @@ mod ops {
             ext: &str,
             bytes: &[u8],
         ) -> Option<attachments::PasteOutcome>;
+        fn composer_stage_pasted_text(&mut self, text: &str) -> Option<attachments::PasteOutcome>;
         fn composer_paste_rejected(&mut self, title: &str, description: &str);
         fn composer_paste_files(&mut self, files: &[std::path::PathBuf]) -> bool;
         fn composer_path_attachments(&self) -> &[PathAttachment];
@@ -165,6 +167,9 @@ mod ops {
             bytes: &[u8],
         ) -> Option<attachments::PasteOutcome> {
             <S as ComposerHost>::composer_stage_pasted_image(self, mime, ext, bytes)
+        }
+        fn composer_stage_pasted_text(&mut self, text: &str) -> Option<attachments::PasteOutcome> {
+            <S as ComposerHost>::composer_stage_pasted_text(self, text)
         }
         fn composer_paste_rejected(&mut self, title: &str, description: &str) {
             <S as ComposerHost>::composer_paste_rejected(self, title, description);
@@ -317,8 +322,8 @@ fn land_inner(s: &mut dyn ops::LandOps, session: &str, local: &str, from: &str, 
     let at_end = s.ends().at_end(session);
     let smooth = s.smooth_timeline() && !s.reduced_motion();
     let smooth_scroll = s.smooth_scroll() && !s.reduced_motion();
+    let target = format!("scroll-{session}");
     if !at_end {
-        let target = format!("scroll-{session}");
         s.return_to_end(session);
         if smooth_scroll {
             s.watch_glide(session, tx);
@@ -326,6 +331,10 @@ fn land_inner(s: &mut dyn ops::LandOps, session: &str, local: &str, from: &str, 
         } else {
             tx.scroll_to_y(target, f32::MAX);
         }
+    } else {
+        // Selecting text at the bottom detaches bottom-following without moving the viewport off
+        // its end; re-pin it so the new prompt and reply stay in view.
+        tx.scroll_to_y(target, f32::MAX);
     }
     if !smooth {
         // An instant commit would also cancel the independent scroll glide.
@@ -504,6 +513,11 @@ pub trait ComposerHost: TimelineHost {
     ) -> Option<attachments::PasteOutcome> {
         None
     }
+    /// Stages large pasted clipboard text as an uploaded `pasted-text-N.txt` path attachment so
+    /// oversized pastes do not block editor shaping; returning `None` falls back to inline paste.
+    fn composer_stage_pasted_text(&mut self, _text: &str) -> Option<attachments::PasteOutcome> {
+        None
+    }
     /// Surfaces a toast when a pasted image is rejected (size limit, or non-vision host without staging).
     fn composer_paste_rejected(&mut self, _title: &str, _description: &str) {}
     /// Files pasted from the clipboard (Finder's ⌘C); true when the host attached them.
@@ -519,8 +533,6 @@ pub trait ComposerHost: TimelineHost {
     /// The upload card's cancel.
     fn composer_cancel_upload(&mut self, _id: &str) {}
     fn composer_quote_chips(&self, _p: &Pal) -> Vec<El> { Vec::new() }
-    fn composer_secret_chips(&self, _p: &Pal) -> Vec<El> { Vec::new() }
-    fn composer_secret_editor(&self, _p: &Pal) -> Option<El> { None }
     fn composer_has_extra_payload(&self) -> bool { false }
 
     /// The key of the suggestion row the composer's popover highlights (`@`, `/`), which the

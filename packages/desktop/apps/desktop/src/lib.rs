@@ -314,17 +314,13 @@ pub(crate) fn init_features() {
 /// unparsed until first PUA glyph) and open/`mmap` `CommitMono` files only when selected;
 /// browsers embed zero font bytes (`FONTS = &[]`), fetch WOFF2 `EAGER_FONT_URLS` before Frame 0
 /// (preloaded in `apps/web/index.html` in parallel with `app_bg.wasm`), and fetch WOFF2
-/// `LATE_FONTS` / `TERMINAL_FONTS` (plus on-demand CommitMono OTF cuts) after Frame 1 or on
-/// demand (`scripts/web.ps1`).
+/// `LATE_FONTS` / `TERMINAL_FONTS` after Frame 1 or on demand (`scripts/web.ps1`).
 macro_rules! define_fonts {
     (
-        eager: [$($e:literal),+],
-        eager_web: [$($w:literal),+],
-        italic: [$($i:literal),+],
-        italic_web: [$($iw:literal),+],
-        terminal: [$($t:literal),+],
-        terminal_web: [$($tw:literal),+],
-        commit: [$($c:literal),+]
+        eager: [$($e:literal),+], eager_web: [$($w:literal),+],
+        italic: [$($i:literal),+], italic_web: [$($iw:literal),+],
+        terminal: [$($t:literal),+], terminal_web: [$($tw:literal),+],
+        commit: [$($c:literal),+], commit_web: [$($cw:literal),+]
     ) => {
         #[cfg(all(not(target_arch = "wasm32"), not(bundle_assets)))]
         static FONTS: &[&[u8]] = &[
@@ -346,7 +342,7 @@ macro_rules! define_fonts {
         #[cfg(target_arch = "wasm32")]
         pub(crate) const EAGER_FONT_URLS: &[&str] = &[$(concat!("fonts/", $w),)+];
         #[cfg(target_arch = "wasm32")]
-        pub(crate) const LATE_FONTS: &[&str] = &[$(concat!("fonts/", $iw),)+ $(concat!("fonts/", $c),)+];
+        pub(crate) const LATE_FONTS: &[&str] = &[$(concat!("fonts/", $iw),)+ $(concat!("fonts/", $cw),)+];
         #[cfg(target_arch = "wasm32")]
         pub(crate) const TERMINAL_FONTS: &[&str] = &[$(concat!("fonts/", $tw),)+];
     };
@@ -358,7 +354,8 @@ define_fonts!(
     italic_web: ["OpenMono-Italic.woff2"],
     terminal: ["OpenMono-Icons.ttf"],
     terminal_web: ["OpenMono-Icons.woff2"],
-    commit: ["CommitMono-400-Regular.otf", "CommitMono-700-Regular.otf", "CommitMono-400-Italic.otf", "CommitMono-700-Italic.otf"]
+    commit: ["CommitMono-400-Regular.otf", "CommitMono-700-Regular.otf", "CommitMono-400-Italic.otf", "CommitMono-700-Italic.otf"],
+    commit_web: ["CommitMono-400-Regular.woff2", "CommitMono-700-Regular.woff2", "CommitMono-400-Italic.woff2", "CommitMono-700-Italic.woff2"]
 );
 #[cfg(all(not(target_arch = "wasm32"), bundle_assets))]
 fn map_font_files(files: &[&str]) -> Box<[&'static [u8]]> {
@@ -454,7 +451,7 @@ pub(crate) fn rune_app(spec: AppSpec<App>) -> rune::App<App> {
     };
     let app = menubar::install(
         app
-            .on_ime(|s, ime, tx| crate::pickers::PickerHost::picker_ime(s, ime, tx) || s.panels_ime(ime))
+            .on_ime(|s, ime, tx| crate::pickers::PickerHost::picker_ime(s, ime, tx) || plugin_host::native::on_app_ime(s, ime))
             // On platforms where native OS pop-up menus are unsupported (Linux and Web/wasm32),
             // render Rune's text-field context menus and fallback pop-up menus with the app's
             // themed drawn popup menu.
@@ -624,23 +621,23 @@ pub fn run_native() {
         servers::sidecar::start();
         launch::head_start();
     }
-    // macOS: start Metal device + metallib prewarm right after sidecar/head-start launch so GPU
-    // init overlaps hooks, theme warm, and platform setup. Skipped under `Renderer::Cpu`.
+    launch::last_exit::init_hooks();
+    let _unwind_guard = launch::last_exit::MainUnwindGuard::arm();
+    // macOS: start Metal device + metallib prewarm right after sidecar/head-start launch and
+    // crash-hook install so GPU init overlaps theme warm and platform setup. Skipped under
+    // `Renderer::Cpu` (and arms `renderer-gpu-probe` before spawning `rune-gpu-prewarm`).
     #[cfg(target_os = "macos")]
     if !headless() && !drive && appearance::effective_launch_renderer() != settings::Renderer::Cpu {
         telemetry::startup("launch.gpu", rune::prewarm_gpu);
     }
-    launch::last_exit::init_hooks();
-    let _unwind_guard = launch::last_exit::MainUnwindGuard::arm();
     notifications::take_activation(rune::extra_args());
     // A jump list from before the swap from OpenCode Desktop's Electron app starts the app with a task flag.
     #[cfg(windows)]
     deep_links::take_startup(rune::extra_args());
     glyph_masks::start();
-    // Warm the launch's actual saved theme and active polarity first on a background thread
-    // (skipping the unused polarity for explicit light/dark schemes, `drive`, and headless runs).
+    // Warm cached default `oc-2` inline; spawn `theme-warm` when uncached or non-default.
     if !drive && !headless() {
-        std::thread::Builder::new().name("theme-warm".into()).spawn(appearance::warm_launch_theme).ok();
+        appearance::spawn_or_warm_launch_theme();
     }
     opencode_kit::client::set_download_dir(dirs::downloads());
     // With `HARNESS_OPEN_EXTERNAL_LOG` set, a debug build or a headless run records every external
@@ -670,15 +667,14 @@ pub fn run_native() {
     }
     telemetry::startup("launch.platform", rune_mac::launch);
     telemetry::startup("launch.notifications", notifications::identify);
-    // Inert on Windows/Linux; also skip the startup span when `RUNE_CPU_FIRST=only` or `--renderer cpu`.
+    // Windows/Linux: `rune::prewarm_gpu()` spawns `rune-gpu-warm` (DX12/Vulkan) with
+    // `CpuFirst::Auto`. Resolve `effective_launch_renderer()` first to skip saved/recovered
+    // `Renderer::Cpu` and arm `renderer-gpu-probe` before GPU init starts; headless runs wait
+    // until after `launch::defer()` below so `LAUNCH` isn't cached early.
     #[cfg(not(target_os = "macos"))]
-    if appearance::renderer_override().map(settings::RendererOverride::renderer) != Some(settings::Renderer::Cpu) {
+    if !headless() && appearance::effective_launch_renderer() != settings::Renderer::Cpu {
         telemetry::startup("launch.gpu", rune::prewarm_gpu);
     }
-    // Windows: no GPU before the first frame. Rune paints it on the CPU and makes the window's GPU
-    // on a below-normal thread once it's on screen, then hands over. Warming the GPU here put its
-    // driver loads beside the launch's: the first frame came 8 ms and the first input 15 ms later
-    // (p50, visible desktop), for a hand-over ~50 ms sooner that nobody sees.
     // Linux: warms fontconfig's shared collection and common fallback families (symbols, emoji,
     // CJK, monospace) on a background thread before the first frame so live layouts hit memory
     // instead of falling back asynchronously. No-op on macOS and Windows.
@@ -707,7 +703,6 @@ pub fn run_native() {
     if harness_writes() && realtime() {
         launch::defer();
     }
-    #[cfg(target_os = "macos")]
     if appearance::effective_launch_renderer() != settings::Renderer::Cpu {
         telemetry::startup("launch.gpu", rune::prewarm_gpu);
     }
@@ -774,9 +769,7 @@ pub fn run_native() {
         .on_close(|s, _| {
             plugin_host::on_app_before_quit(Some(s));
             s.workspace_panes.browser.host.shutdown_sidecar();
-            if let Ok(mut h) = s.workspace_panes.browser.history.try_borrow_mut() {
-                *h = None;
-            }
+            plugin_host::native::browser::history::flush_on_quit(s);
             plugin_host::dispose_window(s, opencode_plugin_spec::DisposeReason::Quit);
             plugin_host::aux_windows::close_all(s);
             plugin_host::native::embeds::close_all(s);

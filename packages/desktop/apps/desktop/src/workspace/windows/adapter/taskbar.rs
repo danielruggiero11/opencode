@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 
 use opencode_feature_windows::close;
 use opencode_feature_windows::taskbar::{Effect, Event, Summary, Taskbar};
@@ -16,6 +17,7 @@ use rustc_hash::FxHashSet;
 
 use super::app_focused;
 use crate::servers::runtime;
+use crate::session::meta::status;
 use crate::{App, TabStatus};
 
 /// Monotonic input stamp covering every value read by `App::taskbar_summary`.
@@ -31,7 +33,6 @@ struct TaskbarStamp {
     pending: u64,
     running: u64,
     working_jobs: u64,
-    inboxes: u64,
     inbox_state: (u64, u64),
     permission_sent: u64,
     settings: u64,
@@ -41,6 +42,8 @@ struct TaskbarStamp {
     prefs_gen: u64,
     plugin_badge: u32,
 }
+
+const ARCHIVE_INDEX_MIN: usize = 16;
 
 static TASKBAR_STAMP: Slot<Cell<Option<TaskbarStamp>>> = Slot::new();
 
@@ -63,12 +66,16 @@ impl App {
                     .slots
                     .untracked(&crate::permission::PERMISSION_SENT)
                     .for_server(server);
+                let (mut pending_lookups, mut pending_by_id) = (0usize, None);
                 for (session, id) in requests {
-                    let (form, required) = match pending.iter().find(|p| p.id() == id) {
-                        Some(Pending::Form { .. }) => (true, false),
-                        Some(Pending::Permission { required, .. }) => (false, *required),
-                        None => (!id.starts_with("per"), false),
-                    };
+                    let (form, required) = status::lookup_pending_indexed(
+                        pending,
+                        id,
+                        &mut pending_lookups,
+                        &mut pending_by_id,
+                        status::pending_kind_of,
+                    )
+                    .unwrap_or_else(|| (!id.starts_with("per"), false));
                     if !form && (permission_sent.busy(id) || (self.auto_accepts(session) && !required)) {
                         continue;
                     }
@@ -81,11 +88,6 @@ impl App {
             for job in self.working_jobs_on(server) {
                 busy_roots.insert(self.root_of(&job.session_id));
             }
-            for (id, inbox) in Tracked::untracked(&self.inboxes) {
-                if !inbox.items.is_empty() || inbox.compaction.is_some() {
-                    busy_roots.insert(self.root_of(id));
-                }
-            }
             for p in pending {
                 if matches!(p, Pending::Permission { .. }) {
                     busy_roots.insert(self.root_of(p.session()));
@@ -93,11 +95,22 @@ impl App {
             }
         }
         let archives = &self.sidebar_inbox.state_untracked().archives;
-        let archived_in_cache = |srv: &ServerKey, id: &str| {
-            archives.get(srv).is_some_and(|a| a.list.iter().any(|s| s.id.as_str() == id))
-        };
-        let is_archived = |srv: &ServerKey, id: &str, info: Option<&SessionInfo>| {
-            info.map_or_else(|| archived_in_cache(srv, id), SessionInfo::is_archived)
+        let mut archive_sets: HashMap<&ServerKey, HashSet<&str>> = HashMap::new();
+        let index_archives = tabs.len() > 1;
+        let mut archived_in_cache = |srv: &ServerKey, id: &str| {
+            if let Some(set) = archive_sets.get(srv) {
+                return set.contains(id);
+            }
+            let Some((key, a)) = archives.get_key_value(srv) else {
+                return false;
+            };
+            if index_archives && a.list.len() > ARCHIVE_INDEX_MIN {
+                let set: HashSet<&str> = a.list.iter().map(|s| s.id.as_str()).collect();
+                let hit = set.contains(id);
+                archive_sets.insert(key, set);
+                return hit;
+            }
+            a.list.iter().any(|s| s.id.as_str() == id)
         };
         let mut counted_active_roots: FxHashSet<&str> = FxHashSet::default();
         let mut sum = tabs.iter().filter(|t| !t.is_draft()).fold(Summary::default(), |mut sum, t| {
@@ -105,9 +118,12 @@ impl App {
                 let info = self.session_untracked(&t.id);
                 let root = self.root_of(&t.id);
                 let root_info = if root == t.id.as_str() { info } else { self.session_untracked(root) };
-                if is_archived(server, &t.id, info)
-                    || (root != t.id.as_str() && is_archived(server, root, root_info))
-                {
+                let archived = info
+                    .map_or_else(|| archived_in_cache(server, &t.id), SessionInfo::is_archived)
+                    || (root != t.id.as_str()
+                        && root_info
+                            .map_or_else(|| archived_in_cache(server, root), SessionInfo::is_archived));
+                if archived {
                     return sum;
                 }
                 let attention = attention_roots.contains(root);
@@ -172,7 +188,6 @@ impl App {
             pending: Tracked::version(&self.pending),
             running: Tracked::version(&self.running),
             working_jobs: self.kernel.slots.version(&crate::subagents::WORKING_JOBS),
-            inboxes: Tracked::version(&self.inboxes),
             inbox_state: (
                 Tracked::id(self.sidebar_inbox.state_tracked()),
                 Tracked::version(self.sidebar_inbox.state_tracked()),

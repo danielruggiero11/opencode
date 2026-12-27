@@ -31,6 +31,8 @@ const KEPT_EVENTS: usize = 256;
 const MAX_WAKE_MARKS: usize = 128;
 /// Replaceable, cancellable per-window wake key for deferred `Wait::Next` wakes (`"drm_next"`).
 const NEXT_DEFER_WAKE_KEY: WakeKey = WakeKey::new(0x6472_6d5f_6e65_7874);
+/// Replaceable, cancellable wake key for `Wait::Next` precompile backoff waits (`0x0700_0900_...`).
+const PRECOMPILE_WAIT_WAKE_KEY: WakeKey = WakeKey::new(0x0700_0900_0000_0000);
 /// Post-input quiet grace (120 ms, matching `HoverPrefetch`'s debounce and `NEXT_BUSY_RETRY`)
 /// before waking a queued `Wait::Next` plugin on a throttled window.
 const NEXT_QUIET_GRACE: Duration = Duration::from_millis(120);
@@ -216,8 +218,9 @@ pub fn wake(host: &mut dyn PluginDormancyHost, id: &str, why: Why) -> bool {
     let running = host.plugin_slot(i, ReadMode::Tracked).running();
     #[cfg(debug_assertions)]
     {
+        use std::io::Write as _;
         let when = match why { Why::Use => "first use", Why::Near => "next turn (a session near, or a surface showing it)", Why::Idle => "idle time" };
-        eprintln!("plugins: started {id} at its {when} in {} us; {caught} server events kept while it slept go to it", started.elapsed().as_micros());
+        writeln!(std::io::stderr(), "plugins: started {id} at its {when} in {} us; {caught} server events kept while it slept go to it", started.elapsed().as_micros()).ok();
     }
     #[cfg(not(debug_assertions))]
     let _ = why;
@@ -517,9 +520,10 @@ fn arm_next_wake(host: &dyn PluginDormancyHost, tx: &mut Tx, now: Instant, idle_
     let deferred_idle = !next_ready && min_wait.is_none() && idle_ready && !idle_delay.is_zero();
     let _ = host.idle_wake_untracked().sync(if deferred_idle { DormantReadiness::DueAfter(idle_delay.as_secs_f64()) } else { DormantReadiness::Idle }, tx);
     if next_ready || (min_wait.is_none() && idle_ready && idle_delay.is_zero()) {
+        tx.cancel_wake(PRECOMPILE_WAIT_WAKE_KEY);
         tx.wake_after(Duration::ZERO);
     } else if let Some(rem) = min_wait {
-        tx.wake_after(rem);
+        tx.wake_after_key(PRECOMPILE_WAIT_WAKE_KEY, rem);
     }
 }
 
@@ -547,7 +551,11 @@ fn step_wait(host: &mut dyn PluginDormancyHost, tx: &mut Tx, wait: Wait, why: Wh
         if ready_id.is_none() { ready_id = Some(id.clone()); }
     }
     let Some(rid) = ready_id else {
-        if let Some(rem) = min_wait { tx.wake_after(rem); }
+        if let Some(rem) = min_wait {
+            tx.wake_after_key(PRECOMPILE_WAIT_WAKE_KEY, rem);
+        } else if wait == Wait::Next {
+            tx.cancel_wake(PRECOMPILE_WAIT_WAKE_KEY);
+        }
         return (any, false);
     };
     if (wait == Wait::Idle || !host.query(Q::Headless)) && host.run_bool(BoolAction::StartAppHalf(&rid)) {
@@ -555,6 +563,7 @@ fn step_wait(host: &mut dyn PluginDormancyHost, tx: &mut Tx, wait: Wait, why: Wh
         return (true, false);
     }
     wake(host, &rid, why);
+    if wait == Wait::Next { tx.cancel_wake(PRECOMPILE_WAIT_WAKE_KEY); }
     arm_next_wake(host, tx, now, Duration::ZERO);
     (true, true)
 }

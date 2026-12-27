@@ -229,7 +229,6 @@ fn build_index(s: &dyn SettingsHost, inputs: &cache::IndexInputs<'_>) -> Vec<Ent
             Page::Providers => "connect api key credentials",
             Page::Models => "model picker visibility",
             Page::Roles => "subagents agents general explore title model",
-            Page::Secrets => "env environment api key secret token",
             _ => "",
         };
         let id = format!("{}::{label}", page.id());
@@ -566,9 +565,7 @@ fn normalize_into(out: &mut String, value: &str) {
             out.push_str(word);
             out[start..].make_ascii_lowercase();
         } else {
-            for ch in word.chars() {
-                out.extend(ch.to_lowercase());
-            }
+            out.push_str(&opencode_search::SearchFold::default().fold(word));
         }
     }
 }

@@ -60,7 +60,6 @@ pub(super) struct IndexStamp {
     leader_key: Option<String>,
     settings_bits: u8,
     pref_vis_hash: u64,
-    env_secrets: Option<bool>,
     local_server_disabled: bool,
     selected_server_key: ServerKey,
     active_server_key: ServerKey,
@@ -68,6 +67,7 @@ pub(super) struct IndexStamp {
     projects_hash: u64,
     plugin_pages_hash: u64,
     plugin_entries_hash: u64,
+    unicode_ready: bool,
 }
 
 struct StampRef<'a> {
@@ -77,7 +77,6 @@ struct StampRef<'a> {
     leader_key: Option<&'a str>,
     settings_bits: u8,
     pref_vis_hash: u64,
-    env_secrets: Option<bool>,
     local_server_disabled: bool,
     selected_server_key: &'a ServerKey,
     active_server_key: &'a ServerKey,
@@ -85,6 +84,7 @@ struct StampRef<'a> {
     projects_hash: u64,
     plugin_pages_hash: u64,
     plugin_entries_hash: u64,
+    unicode_ready: bool,
 }
 
 impl IndexStamp {
@@ -95,7 +95,6 @@ impl IndexStamp {
             && self.leader_key.as_deref() == other.leader_key
             && self.settings_bits == other.settings_bits
             && self.pref_vis_hash == other.pref_vis_hash
-            && self.env_secrets == other.env_secrets
             && self.local_server_disabled == other.local_server_disabled
             && self.selected_server_key == *other.selected_server_key
             && self.active_server_key == *other.active_server_key
@@ -103,6 +102,7 @@ impl IndexStamp {
             && self.projects_hash == other.projects_hash
             && self.plugin_pages_hash == other.plugin_pages_hash
             && self.plugin_entries_hash == other.plugin_entries_hash
+            && self.unicode_ready == other.unicode_ready
     }
 }
 
@@ -237,7 +237,6 @@ pub(super) fn cached_index_with(s: &dyn SettingsHost, snap: &Snapshot<'_>) -> Ca
     let pref_vis_hash = vh.finish();
 
     let selected_server_key = &s.settings_pages().server.key;
-    let env_secrets = s.env_secrets_flag(selected_server_key);
     let local_server_disabled = s.local_server_disabled();
     let active_server_key = s.active_server_key();
 
@@ -288,6 +287,10 @@ pub(super) fn cached_index_with(s: &dyn SettingsHost, snap: &Snapshot<'_>) -> Ca
     };
     let (plugin_entries_hash, resolved_pages) = hash_plugin_search(s, plugin_search);
 
+    #[cfg(target_arch = "wasm32")]
+    let unicode_ready = opencode_search::has_unicode_ops();
+    #[cfg(not(target_arch = "wasm32"))]
+    let unicode_ready = true;
     let stamp_ref = StampRef {
         locale,
         overrides_ver,
@@ -295,7 +298,6 @@ pub(super) fn cached_index_with(s: &dyn SettingsHost, snap: &Snapshot<'_>) -> Ca
         leader_key,
         settings_bits,
         pref_vis_hash,
-        env_secrets,
         local_server_disabled,
         selected_server_key,
         active_server_key: &active_server_key,
@@ -303,6 +305,7 @@ pub(super) fn cached_index_with(s: &dyn SettingsHost, snap: &Snapshot<'_>) -> Ca
         projects_hash,
         plugin_pages_hash,
         plugin_entries_hash,
+        unicode_ready,
     };
     if catalog_ver != 0
         && let Some(hit) = INDEX_CACHE.with_borrow(|slot| slot.as_ref().filter(|c| c.stamp.matches(&stamp_ref)).cloned())
@@ -334,7 +337,6 @@ pub(super) fn cached_index_with(s: &dyn SettingsHost, snap: &Snapshot<'_>) -> Ca
         leader_key: leader_key.map(str::to_owned),
         settings_bits,
         pref_vis_hash,
-        env_secrets,
         local_server_disabled,
         selected_server_key: selected_server_key.clone(),
         active_server_key,
@@ -342,6 +344,7 @@ pub(super) fn cached_index_with(s: &dyn SettingsHost, snap: &Snapshot<'_>) -> Ca
         projects_hash,
         plugin_pages_hash,
         plugin_entries_hash,
+        unicode_ready,
     };
     let built = CachedIndex { stamp, entries };
     INDEX_CACHE.with_borrow_mut(|slot| *slot = Some(built.clone()));

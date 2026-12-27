@@ -44,12 +44,15 @@ const PREBAKED_EN: &str = include_str!("../../../../assets/web-plugin-records-en
 pub(super) type PackModules = Arc<[(Box<str>, Box<[u8]>)]>;
 
 /// Seeds missing or stale bundled plugin entries from [`PREBAKED_EN`] when the active UI locale is
-/// English and each entry's hash matches the compiled build's `HASHES` table. Leaves `found`
+/// English and each entry's hash matches the compiled build's `HASHES` table. Returns `found`
+/// without parsing [`PREBAKED_EN`] when every embedded built-in already matches. Leaves `found`
 /// `None` if no stored records existed and nothing matched.
 pub(super) fn seed_prebaked(
     mut found: Option<BTreeMap<String, Record>>,
 ) -> Option<BTreeMap<String, Record>> {
-    if opencode_i18n::locale().id() != "en" {
+    if opencode_i18n::locale().id() != "en"
+        || found.as_ref().is_some_and(all_prebaked_current)
+    {
         return found;
     }
     let prebaked = parse_records(PREBAKED_EN);
@@ -69,6 +72,18 @@ pub(super) fn seed_prebaked(
         }
     }
     found
+}
+
+/// Returns `true` when `map` already holds a matching English record for every embedded `wasm32`
+/// built-in, letting warm launches skip parsing [`PREBAKED_EN`] with zero heap allocations.
+fn all_prebaked_current(map: &BTreeMap<String, Record>) -> bool {
+    super::sources::builtin_ids().all(|id| {
+        let Some(embedded) = super::sources::embedded_hash(id) else {
+            return true;
+        };
+        map.get(id)
+            .is_some_and(|cur| cur.locale == "en" && cur.hash.as_str() == embedded)
+    })
 }
 
 /// Starts a fresh async activation generation for `id`, failing any abandoned pending actions from
@@ -119,8 +134,13 @@ pub(super) fn prepare_reload(origin: &Origin, manifest: &Manifest) -> Result<hot
 
 /// Transitions `Life::Loading` plugin `i` into `Life::Errored` when its `.psbcpack` or
 /// `psychoscript` chunk load fails (without constructing an empty VM in `main.wasm`).
-fn fail_pack_load(app: &mut App, i: usize, err: String) {
-    drive(app, i, LifeEvent::StartFailed(None, err));
+fn fail_pack_load(app: &mut App, i: usize, err: String, notify: bool) {
+    let event = LifeEvent::StartFailed(None, err);
+    if notify {
+        drive(app, i, event);
+    } else {
+        super::lifecycle::drive_quiet(app, i, event);
+    }
 }
 
 /// Re-checks every `Life::Loading` plugin once the lazy `psychoscript` Wasm chunk finishes loading.
@@ -175,7 +195,7 @@ pub(super) fn on_engine_failed(app: &mut App, err: &str, stale: bool, show_toast
             app.plugins.clear_model_badges(id, None);
             super::dormant::doze(app, i, record, false);
         } else {
-            fail_pack_load(app, i, err.to_owned());
+            fail_pack_load(app, i, err.to_owned(), false);
         }
     }
     if show_toast {
@@ -221,10 +241,10 @@ pub(super) fn on_async_ready(
         super::poll_state::mark_dirty(app);
     } else if let Some(err) = pack_err {
         cancel_loading(app, id, &format!("plugin failed to load: {err}"));
-        fail_pack_load(app, i, err);
+        fail_pack_load(app, i, err, true);
     } else {
         let waiting_store =
-            !app.plugins.list[i].manifest.stores.is_empty() && !stores::answers_for(&app.plugins.record_key(id));
+            !app.plugins.list[i].manifest.stores.is_empty() && !stores::answers_for(&app.plugins.store_key(id));
         if waiting_store || needs_pack(app, i) {
             return;
         }

@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use opencode_kit::model::{BrowserGrant, Inbox, Pending};
+use opencode_kit::model::{BrowserGrant, Pending, SessionInfo};
 use opencode_kit::servers::ServerKey;
 use rune::Tracked;
 use rustc_hash::FxHashSet;
@@ -12,25 +12,17 @@ use crate::App;
 use super::super::host::DeferredSubagentReadiness;
 
 const MAX_ANCESTOR_DEPTH: usize = 32;
-
-/// Matches `App::inbox_busy` so parked `Delivery::Queue` items and synthetic waiting notices do
-/// not pin idle offscreen `browser-rpc-attach` threads.
-#[inline]
-fn inbox_has_work(inbox: &Inbox) -> bool {
-    inbox.steering().next().is_some() || inbox.compaction.is_some()
-}
+const SESSION_INDEX_THRESHOLD: usize = 16;
 
 fn session_has_activity(
     sid: &str,
     starting: bool,
     running: &HashSet<String>,
-    inboxes: &HashMap<String, Inbox>,
     pending: &[Pending],
     requests: &HashSet<(String, String)>,
 ) -> bool {
     starting
         || running.contains(sid)
-        || inboxes.get(sid).is_some_and(inbox_has_work)
         || pending.iter().any(|p| p.session() == sid)
         || requests.iter().any(|(s, _)| s == sid)
 }
@@ -47,14 +39,10 @@ pub(super) fn active_has_no_in_flight_work(app: &App) -> bool {
     Tracked::untracked(&app.running).is_empty()
         && Tracked::untracked(&app.pending).is_empty()
         && Tracked::untracked(&app.requests).is_empty()
-        && !Tracked::untracked(&app.inboxes).values().any(inbox_has_work)
 }
 
 pub(super) fn active_work_queues_empty(app: &App) -> bool {
-    Tracked::untracked(&app.running).is_empty()
-        && Tracked::untracked(&app.inboxes).is_empty()
-        && Tracked::untracked(&app.pending).is_empty()
-        && Tracked::untracked(&app.requests).is_empty()
+    active_has_no_in_flight_work(app)
 }
 
 pub(super) fn is_child_session_on(app: &App, server: &ServerKey, sid: &str) -> bool {
@@ -91,7 +79,6 @@ pub(super) fn session_active_or_unsynced_on(
             sid,
             starting,
             Tracked::untracked(&app.running),
-            Tracked::untracked(&app.inboxes),
             Tracked::untracked(&app.pending),
             Tracked::untracked(&app.requests),
         );
@@ -102,8 +89,8 @@ pub(super) fn session_active_or_unsynced_on(
     crate::servers::runtime::with_parked_browser_rpc_data(
         app,
         server,
-        |synced, running, inboxes, pending, requests| {
-            !synced || session_has_activity(sid, starting, running, inboxes, pending, requests)
+        |synced, running, _, pending, requests| {
+            !synced || session_has_activity(sid, starting, running, pending, requests)
         },
     )
     .unwrap_or(true)
@@ -137,7 +124,6 @@ pub(super) fn session_self_active_here(app: &App, sid: &str) -> bool {
         sid,
         Tracked::untracked(&app.queue.starts).has(sid),
         Tracked::untracked(&app.running),
-        Tracked::untracked(&app.inboxes),
         Tracked::untracked(&app.pending),
         Tracked::untracked(&app.requests),
     )
@@ -149,11 +135,41 @@ pub(super) fn subtree_active_here(app: &App, sid: &str) -> bool {
     }
     let in_subtree = |x: &str| x == sid || app.descends(x, sid);
     Tracked::untracked(&app.running).iter().any(|x| in_subtree(x))
-        || Tracked::untracked(&app.inboxes)
-            .iter()
-            .any(|(x, inbox)| inbox_has_work(inbox) && in_subtree(x))
         || Tracked::untracked(&app.pending).iter().any(|p| in_subtree(p.session()))
         || Tracked::untracked(&app.requests).iter().any(|(x, _)| in_subtree(x))
+}
+
+/// Resolves `cur`'s parent from `sessions` (first entry wins), falling back to `states` only when
+/// `cur` is absent from `sessions` (`None`, never `Some(None)`). Lazily builds a transient SipHash
+/// index when `allow_index` is set and `sessions.len() > SESSION_INDEX_THRESHOLD`.
+fn parked_session_parent<'a>(
+    sessions: &'a [SessionInfo],
+    parent_index: &mut Option<HashMap<&'a str, Option<&'a str>>>,
+    allow_index: bool,
+    states: &'a crate::session_state::States,
+    srv: &str,
+    cur: &str,
+) -> Option<&'a str> {
+    let from_sessions = if let Some(index) = parent_index.as_ref() {
+        index.get(cur).copied()
+    } else if allow_index && sessions.len() > SESSION_INDEX_THRESHOLD {
+        let mut index = HashMap::with_capacity(sessions.len());
+        for info in sessions {
+            index.entry(info.id.as_str()).or_insert(info.parent.as_deref());
+        }
+        let found = index.get(cur).copied();
+        *parent_index = Some(index);
+        found
+    } else {
+        sessions
+            .iter()
+            .find(|s| s.id == cur)
+            .map(|info| info.parent.as_deref())
+    };
+    match from_sessions {
+        Some(parent) => parent,
+        None => states.parent(srv, cur),
+    }
 }
 
 pub(super) fn parked_subagent_deferred_readiness(
@@ -167,18 +183,13 @@ pub(super) fn parked_subagent_deferred_readiness(
     let active_ids: Option<Vec<String>> = crate::servers::runtime::with_parked_browser_rpc_data(
         app,
         server,
-        |synced, running, inboxes, pending, requests| {
+        |synced, running, _, pending, requests| {
             if !synced {
                 return None;
             }
             let mut ids = Vec::new();
             for x in running {
                 ids.push(x.clone());
-            }
-            for (x, inbox) in inboxes {
-                if inbox_has_work(inbox) {
-                    ids.push(x.clone());
-                }
             }
             for p in pending {
                 ids.push(p.session().to_owned());
@@ -197,11 +208,12 @@ pub(super) fn parked_subagent_deferred_readiness(
         return DeferredSubagentReadiness::Drop;
     }
     let states = Tracked::untracked(&app.services.session_states);
+    let srv = server.as_str();
     crate::servers::runtime::with_parked_session_data(app, server, |sessions, _| {
         let is_child = match sessions.iter().find(|s| s.id == sid) {
             Some(info) => Some(info.parent.as_deref().is_some_and(|p| !p.is_empty() && p != sid)),
             None => states
-                .parent(server.as_str(), sid)
+                .parent(srv, sid)
                 .map(|p| !p.is_empty() && p != sid)
                 .or_else(|| (!sessions.is_empty()).then_some(false)),
         };
@@ -211,13 +223,19 @@ pub(super) fn parked_subagent_deferred_readiness(
         if !is_child {
             return DeferredSubagentReadiness::Drop;
         }
+        let multi_active = active_ids.len() > 1;
+        let mut parent_index = None;
         let descendant_active = active_ids.iter().any(|start| {
             let mut cur = start.as_str();
-            for _ in 0..MAX_ANCESTOR_DEPTH {
-                let parent = match sessions.iter().find(|s| s.id == cur) {
-                    Some(info) => info.parent.as_deref(),
-                    None => states.parent(server.as_str(), cur),
-                };
+            for hop in 0..MAX_ANCESTOR_DEPTH {
+                let parent = parked_session_parent(
+                    sessions,
+                    &mut parent_index,
+                    multi_active || hop > 0,
+                    states,
+                    srv,
+                    cur,
+                );
                 let Some(p) = parent.filter(|p| !p.is_empty() && *p != cur) else {
                     return false;
                 };
@@ -315,9 +333,8 @@ pub(super) fn parked_session_busy(app: &App, server: &ServerKey, sid: &str) -> b
     crate::servers::runtime::with_parked_browser_rpc_data(
         app,
         server,
-        |_, running, inboxes, pending, requests| {
+        |_, running, _, pending, requests| {
             running.contains(sid)
-                || inboxes.get(sid).is_some_and(inbox_has_work)
                 || pending.iter().any(|p| p.session() == sid)
                 || requests.iter().any(|(s, _)| s == sid)
         },
@@ -335,13 +352,11 @@ pub(super) fn session_or_subtree_busy_on(app: &App, server: &ServerKey, sid: &st
     crate::servers::runtime::with_parked_browser_rpc_data(
         app,
         server,
-        |_, running, inboxes, pending, _| {
+        |_, running, _, pending, _| {
             let descends = |x: &str| {
                 x != sid && crate::session_state::ancestors_any_on(app, server, x, |a| a == sid)
             };
-            if running.iter().any(|x| descends(x))
-                || inboxes.iter().any(|(x, inbox)| inbox_has_work(inbox) && descends(x))
-            {
+            if running.iter().any(|x| descends(x)) {
                 return true;
             }
             let is_perm = |p: &Pending| matches!(p, Pending::Permission { .. });
@@ -365,17 +380,12 @@ pub(super) fn parked_busy_ancestors(
     crate::servers::runtime::with_parked_browser_rpc_data(
         app,
         server,
-        |synced, running, inboxes, pending, requests| {
+        |synced, running, _, pending, requests| {
             if !synced {
                 return;
             }
             for sid in running {
                 seeds.insert(sid.clone());
-            }
-            for (sid, inbox) in inboxes {
-                if inbox_has_work(inbox) {
-                    seeds.insert(sid.clone());
-                }
             }
             for p in pending {
                 seeds.insert(p.session().to_owned());
